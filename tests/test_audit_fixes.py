@@ -856,3 +856,77 @@ def test_ikuai_legacy_respects_verify_tls():
     )
     assert svc._verify_tls is False
     svc.close()
+
+
+def test_config_v1_without_schema_version_migrates_to_v3(tmp_path, monkeypatch):
+    import yaml
+    from app.config import ConfigManager, CURRENT_SCHEMA_VERSION
+    import app.utils.secret_crypto as sc
+
+    monkeypatch.setattr(sc, "_KEY_FILE", tmp_path / ".secret_key")
+    monkeypatch.setattr(sc, "_cached_key", None)
+
+    # Fresh non-existent config starts directly at CURRENT_SCHEMA_VERSION with migrated=False
+    fresh_path = tmp_path / "fresh.yaml"
+    fresh_data, fresh_migrated = ConfigManager(path=str(fresh_path)).load()
+    assert fresh_data["schema_version"] == CURRENT_SCHEMA_VERSION
+    assert fresh_migrated is False
+
+    # Legacy v1 config without schema_version key must run v1 -> v2 -> v3 encryption
+    cfg_path = tmp_path / "config.yaml"
+    legacy_v1 = {
+        "ikuai": {"enabled": True, "password": "plain-ikuai-password", "token": "plain-ikuai-token"},
+        "mihosts": {"enabled": False, "enable": True, "token": "plain-mihosts-token"},
+        "backup": {"webdav_password": "plain-webdav-password"},
+    }
+    cfg_path.write_text(yaml.safe_dump(legacy_v1, allow_unicode=True), encoding="utf-8")
+
+    data, migrated = ConfigManager(path=str(cfg_path)).load()
+    assert migrated is True
+    assert data["schema_version"] == CURRENT_SCHEMA_VERSION
+    assert data["ikuai"]["password"].startswith("enc:")
+    assert data["ikuai"]["token"].startswith("enc:")
+    assert data["mihosts"]["token"].startswith("enc:")
+    assert data["backup"]["webdav_password"].startswith("enc:")
+    assert sc.decrypt_secret(data["ikuai"]["password"]) == "plain-ikuai-password"
+    assert sc.decrypt_secret(data["ikuai"]["token"]) == "plain-ikuai-token"
+    assert sc.decrypt_secret(data["mihosts"]["token"]) == "plain-mihosts-token"
+    assert sc.decrypt_secret(data["backup"]["webdav_password"]) == "plain-webdav-password"
+    assert data["mihosts"]["enabled"] is True
+    assert "enable" not in data["mihosts"]
+
+
+def test_config_v2_to_v3_migrates_legacy_mihosts_enable_and_reload_persists(tmp_path, monkeypatch):
+    import yaml
+    from app.config import Config, ConfigManager, CURRENT_SCHEMA_VERSION
+    import app.utils.secret_crypto as sc
+
+    monkeypatch.setattr(sc, "_KEY_FILE", tmp_path / ".secret_key")
+    monkeypatch.setattr(sc, "_cached_key", None)
+
+    enc_pw = sc.encrypt_secret("v2-existing-password")
+    cfg_path = tmp_path / "config.yaml"
+    legacy_v2 = {
+        "schema_version": 2,
+        "ikuai": {"enabled": True, "password": enc_pw, "token": "v2-plain-token"},
+        "mihosts": {"enabled": False, "enable": True, "token": "v2-plain-mi-token"},
+    }
+    cfg_path.write_text(yaml.safe_dump(legacy_v2, allow_unicode=True), encoding="utf-8")
+
+    cfg = Config()
+    cfg._manager = ConfigManager(path=str(cfg_path))
+    cfg.reload()
+
+    assert cfg.get("schema_version") == CURRENT_SCHEMA_VERSION
+    assert cfg.get("ikuai.password") == enc_pw
+    assert cfg.get("mihosts.enabled") is True
+    assert "enable" not in cfg.get("mihosts")
+    assert sc.decrypt_secret(cfg.get("ikuai.token")) == "v2-plain-token"
+    assert sc.decrypt_secret(cfg.get("mihosts.token")) == "v2-plain-mi-token"
+
+    # Reload after backup restore must persist migrated v3 config to disk
+    on_disk = yaml.safe_load(cfg_path.read_text(encoding="utf-8"))
+    assert on_disk["schema_version"] == CURRENT_SCHEMA_VERSION
+    assert on_disk["mihosts"]["enabled"] is True
+    assert "enable" not in on_disk["mihosts"]
+    assert on_disk["mihosts"]["token"].startswith("enc:")

@@ -253,6 +253,17 @@ def _normalize_hosts_config(data: dict) -> dict:
     return normalized
 
 
+def _normalize_mihosts_config(data: dict) -> dict:
+    """统一 mihosts 配置结构，兼容旧版前端写入的 enable 字段并清理重复键。"""
+    normalized = ConfigManager._deep_copy(data)
+    mihosts = normalized.get("mihosts")
+    if isinstance(mihosts, dict) and "enable" in mihosts:
+        legacy_enable = mihosts.pop("enable")
+        if legacy_enable and not mihosts.get("enabled"):
+            mihosts["enabled"] = True
+    return normalized
+
+
 # ==================== 默认配置 ====================
 DEFAULT_CONFIG: dict = {
 
@@ -463,10 +474,15 @@ def _migrate_v2_to_v3(data: dict) -> dict:
         ikuai["token"] = _enc(ikuai.get("token", ""))
 
     mihosts = data.get("mihosts")
-    if isinstance(mihosts, dict) and isinstance(mihosts.get("token", ""), str):
-        mihosts["token"] = _enc(mihosts.get("token", ""))
+    if isinstance(mihosts, dict):
+        if isinstance(mihosts.get("token", ""), str):
+            mihosts["token"] = _enc(mihosts.get("token", ""))
+        if "enable" in mihosts:
+            legacy_enable = mihosts.pop("enable")
+            if legacy_enable and not mihosts.get("enabled"):
+                mihosts["enabled"] = True
 
-    logger.info("配置迁移 v2→v3 完成：ikuai/mihosts Token 已加密")
+    logger.info("配置迁移 v2→v3 完成：ikuai/mihosts Token 已加密并统一 mihosts.enabled")
     return data
 
 
@@ -543,6 +559,15 @@ class ConfigManager:
                 logger.info(f"配置文件不存在：{self._path}，使用默认配置")
                 loaded = {}
 
+            if not isinstance(loaded, dict):
+                logger.warning(f"配置文件根节点非映射结构，已回退到默认配置：{self._path}")
+                loaded = {}
+
+            # 历史 v1 配置文件可能未写入 schema_version 字段，合并默认值前先显式标为 v1，
+            # 防止被 DEFAULT_CONFIG 中的 CURRENT_SCHEMA_VERSION 覆盖而跳过迁移。
+            if loaded and "schema_version" not in loaded:
+                loaded = {**loaded, "schema_version": 1}
+
             # 合并默认配置（loaded 优先级更高）
             self._data = self._merge_defaults(loaded)
 
@@ -562,6 +587,9 @@ class ConfigManager:
 
             # 统一 hosts 配置结构
             self._data = _normalize_hosts_config(self._data)
+
+            # 统一 mihosts 配置结构（兼容旧版 enable 字段）
+            self._data = _normalize_mihosts_config(self._data)
 
             self._loaded = True
 
@@ -728,9 +756,11 @@ class Config:
             self._manager.save(self._data)
 
     def reload(self):
-        """从文件重新加载配置"""
+        """从文件重新加载配置；若触发了 schema 迁移则同步落盘。"""
         with self._manager._lock:
-            self._data, _ = self._manager.load()
+            self._data, migrated = self._manager.load()
+            if migrated and os.path.exists(self._manager._path):
+                self._manager.save(self._data)
 
 
 # 全局单例
