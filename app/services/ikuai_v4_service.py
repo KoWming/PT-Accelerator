@@ -16,7 +16,8 @@ class IkuaiV4Service(IkuaiService):
 
     def __init__(self, host: str, token: str, verify_tls: bool = True):
         super().__init__()
-        if "://" not in host:
+        host = str(host or "").strip()
+        if host and "://" not in host:
             host = "https://" + host
         parsed = urlparse(host)
         if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password:
@@ -106,6 +107,16 @@ class IkuaiV4Service(IkuaiService):
         else:
             self._request("POST", self.RULES, json=body)
 
+    @staticmethod
+    def _same_ip(raw_ip: object, expected_ip: str) -> bool:
+        text = str(raw_ip or "").strip()
+        if text == expected_ip:
+            return True
+        try:
+            return str(ipaddress.ip_address(text)) == expected_ip
+        except ValueError:
+            return False
+
     def sync_hosts_to_dns(self, hosts: list[dict]) -> bool:
         self._last_sync_success = False
         self.last_sync_error = ""
@@ -129,19 +140,21 @@ class IkuaiV4Service(IkuaiService):
             records = self.get_dns_records()  # Failure aborts; never treat it as an empty list.
             plan = []
             for domain, ip in desired.items():
-                matches = [r for r in records if str(r.get("domain", "")).lower().rstrip(".") == domain]
+                matches = [r for r in records if str(r.get("domain", "")).strip().lower().rstrip(".") == domain]
                 if any(r.get("comment") != self.COMMENT for r in matches) or len(matches) > 1:
                     raise ValueError("目标域名已有其他规则，请先处理冲突")
                 record = matches[0] if matches else None
-                if record and str(record.get("dns_addr")) == ip and record.get("enabled") in (True, 1, "1", "yes"):
+                if record and self._same_ip(record.get("dns_addr"), ip) and record.get("enabled") in (True, 1, "1", "yes"):
                     continue
                 plan.append((domain, ip, record))
             for domain, ip, record in plan:
                 self._write_rule(domain, ip, record)
             actual = self.get_dns_records()
             self._last_sync_success = all(any(
-                r.get("domain") == domain and r.get("dns_addr") == ip
-                and r.get("comment") == self.COMMENT and r.get("enabled") in (True, 1, "1", "yes")
+                str(r.get("domain", "")).strip().lower().rstrip(".") == domain
+                and self._same_ip(r.get("dns_addr"), ip)
+                and r.get("comment") == self.COMMENT
+                and r.get("enabled") in (True, 1, "1", "yes")
                 for r in actual
             ) for domain, ip in desired.items())
             if not self._last_sync_success:

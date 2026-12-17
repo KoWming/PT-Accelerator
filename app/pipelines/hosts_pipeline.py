@@ -49,16 +49,24 @@ class HostsPipeline:
         if not config.get("ikuai.enabled", False):
             return None
 
-        service = create_ikuai_service(
-            host=config.get("ikuai.host", ""),
-            port=None,
-            username=config.get("ikuai.username", "admin"),
-            password=decrypt_secret(config.get("ikuai.password", "")),
-            api_version=config.get("ikuai.api_version", "legacy"),
-            token=decrypt_secret(config.get("ikuai.token", "")),
-            verify_tls=config.get("ikuai.verify_tls", True),
-        )
-        return service if service.is_enabled else None
+        try:
+            service = create_ikuai_service(
+                host=config.get("ikuai.host", ""),
+                port=None,
+                username=config.get("ikuai.username", "admin"),
+                password=decrypt_secret(config.get("ikuai.password", "")),
+                api_version=config.get("ikuai.api_version", "legacy"),
+                token=decrypt_secret(config.get("ikuai.token", "")),
+                verify_tls=config.get("ikuai.verify_tls", True),
+            )
+        except ValueError as exc:
+            logger.warning(f"初始化爱快服务失败：{exc}")
+            return None
+
+        if not service.is_enabled:
+            service.close()
+            return None
+        return service
 
     async def run(
         self,
@@ -181,18 +189,27 @@ class HostsPipeline:
             self._hosts.save_history_ips(managed_mapping)
 
             # Step 6: iKuai 同步（仅同步 CFST 生成的 tracker 记录）
-            service = self._create_ikuai_service()
-            if service:
-                try:
-                    result["ikuai_synced"] = service.sync_hosts_to_dns(cf_hosts)
-                    result["ikuai_sync_count"] = len(cf_hosts) if result["ikuai_synced"] else 0
-                    if result["ikuai_synced"]:
-                        logger.info(f"iKuai DNS 同步完成：{len(cf_hosts)} 条记录")
-                    else:
-                        result["errors"].append("iKuai DNS 同步失败")
-                        result["success"] = False
-                finally:
-                    service.close()
+            if cf_hosts:
+                service = self._create_ikuai_service()
+                if service:
+                    try:
+                        result["ikuai_synced"] = service.sync_hosts_to_dns(cf_hosts)
+                        result["ikuai_sync_count"] = len(cf_hosts) if result["ikuai_synced"] else 0
+                        if result["ikuai_synced"]:
+                            logger.info(f"iKuai DNS 同步完成：{len(cf_hosts)} 条记录")
+                        else:
+                            detail = getattr(service, "last_sync_error", "")
+                            error_msg = (
+                                f"iKuai DNS 同步失败：{detail}"
+                                if isinstance(detail, str) and detail
+                                else "iKuai DNS 同步失败"
+                            )
+                            result["errors"].append(error_msg)
+                            result["success"] = False
+                    finally:
+                        service.close()
+            elif config.get("ikuai.enabled", False):
+                logger.info("当前无 CFST Tracker 记录，跳过 iKuai DNS 同步")
 
             # Step 7: 发送通知
             self._send_notification(result=result, notify_context=notify_context)

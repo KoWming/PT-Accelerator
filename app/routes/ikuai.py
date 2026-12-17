@@ -9,9 +9,11 @@ from app.auth import verify_session, verify_csrf_token
 from app.config import config
 from app.services.ikuai_service import IkuaiService
 from app.services.ikuai_v4_service import create_ikuai_service
+from app.utils.logger import get_logger
 from app.utils.secret_crypto import encrypt_secret, decrypt_secret
 
 router = APIRouter(tags=["爱快DNS"])
+logger = get_logger(__name__)
 
 
 def _sync_failure_message(service: IkuaiService) -> str:
@@ -48,19 +50,27 @@ def _normalize_ikuai_endpoint(host: str, port: int | None = None) -> tuple[str, 
 
 
 def _get_ikuai_service() -> IkuaiService | None:
-    """获取爱快服务实例（如果已启用）"""
+    """获取爱快服务实例（如果已启用且配置有效）"""
     if not config.get("ikuai.enabled", False):
         return None
 
-    service = create_ikuai_service(
-        host=config.get("ikuai.host", ""),
-        port=None,
-        username=config.get("ikuai.username", "admin"),
-        password=decrypt_secret(config.get("ikuai.password", "")),
-        api_version=config.get("ikuai.api_version", "legacy"),
-        token=decrypt_secret(config.get("ikuai.token", "")),
-        verify_tls=config.get("ikuai.verify_tls", True),
-    )
+    try:
+        service = create_ikuai_service(
+            host=config.get("ikuai.host", ""),
+            port=None,
+            username=config.get("ikuai.username", "admin"),
+            password=decrypt_secret(config.get("ikuai.password", "")),
+            api_version=config.get("ikuai.api_version", "legacy"),
+            token=decrypt_secret(config.get("ikuai.token", "")),
+            verify_tls=config.get("ikuai.verify_tls", True),
+        )
+    except ValueError as exc:
+        logger.warning("初始化爱快服务失败：%s", exc)
+        return None
+
+    if not service.is_enabled:
+        service.close()
+        return None
     return service
 
 
@@ -105,10 +115,7 @@ def test_connection(body: dict | None = None, session: dict = Depends(verify_ses
     verify_tls = body.get("verify_tls", config.get("ikuai.verify_tls", True))
     port = body.get("port")
 
-    if host and api_version == "v4" and "://" not in host:
-        host = "https://" + host
-    host, port, _scheme = _normalize_ikuai_endpoint(host, port)
-    if api_version not in ("legacy", "v4") or (api_version == "v4" and _scheme != "https"):
+    if api_version not in ("legacy", "v4"):
         return {"success": False, "message": "请选择有效的 API 版本；4.0 必须使用 HTTPS"}
 
     enabled = body.get("enabled")
@@ -118,22 +125,36 @@ def test_connection(body: dict | None = None, session: dict = Depends(verify_ses
     if not enabled:
         return {"success": False, "message": "爱快 DNS 功能未启用"}
 
+    if host and api_version == "v4" and "://" not in host:
+        host = "https://" + host
+    host, port, _scheme = _normalize_ikuai_endpoint(host, port)
+
     if not host:
         return {"success": False, "message": "请先填写爱快路由器地址"}
+
+    if api_version == "v4" and _scheme != "https":
+        return {"success": False, "message": "请选择有效的 API 版本；4.0 必须使用 HTTPS"}
 
     if not (token if api_version == "v4" else password):
         return {"success": False, "message": "请先填写 API Token" if api_version == "v4" else "请先填写爱快密码"}
 
-    service = create_ikuai_service(
-        host=host,
-        port=port,
-        username=username,
-        password=password,
-        api_version=api_version, token=token, verify_tls=verify_tls,
-    )
+    try:
+        service = create_ikuai_service(
+            host=host,
+            port=port,
+            username=username,
+            password=password,
+            api_version=api_version,
+            token=token,
+            verify_tls=verify_tls,
+        )
+    except ValueError as exc:
+        return {"success": False, "message": str(exc)}
 
-    success, message = service.test_connection()
-    service.close()
+    try:
+        success, message = service.test_connection()
+    finally:
+        service.close()
 
     return {"success": success, "message": message}
 
@@ -171,16 +192,17 @@ def sync_dns(hosts: list[dict], session: dict = Depends(verify_session), _csrf: 
     if not service:
         return {"success": False, "message": "爱快 DNS 功能未启用"}
 
-    if not hosts:
-        return {"success": False, "message": "没有需要同步的 hosts"}
+    try:
+        if not hosts:
+            return {"success": False, "message": "没有需要同步的 hosts"}
 
-    success = service.sync_hosts_to_dns(hosts)
-    service.close()
-
-    if success:
-        return {"success": True, "message": f"成功同步 {len(hosts)} 条记录"}
-    else:
-        return {"success": False, "message": _sync_failure_message(service)}
+        success = service.sync_hosts_to_dns(hosts)
+        if success:
+            return {"success": True, "message": f"成功同步 {len(hosts)} 条记录"}
+        else:
+            return {"success": False, "message": _sync_failure_message(service)}
+    finally:
+        service.close()
 
 
 @router.post("/sync-now")
@@ -227,7 +249,6 @@ def sync_now(session: dict = Depends(verify_session), _csrf: None = Depends(veri
 
     try:
         success = service.sync_hosts_to_dns(cf_hosts)
-        service.close()
         if success:
             return {
                 "success": True,
@@ -239,6 +260,8 @@ def sync_now(session: dict = Depends(verify_session), _csrf: None = Depends(veri
             return {"success": False, "message": _sync_failure_message(service)}
     except Exception as e:
         return {"success": False, "message": f"同步出错：{e}"}
+    finally:
+        service.close()
 
 
 @router.post("/save")
@@ -262,10 +285,13 @@ def save_config(body: dict, session: dict = Depends(verify_session), _csrf: None
     if not password or password == "********":
         password = decrypt_secret(config.get("ikuai.password", ""))
 
+    if api_version not in ("legacy", "v4"):
+        return {"success": False, "message": "请选择有效的 API 版本；4.0 必须使用 HTTPS"}
+
     if host and api_version == "v4" and "://" not in host:
         host = "https://" + host
     host, port, _scheme = _normalize_ikuai_endpoint(host, port)
-    if api_version not in ("legacy", "v4") or (api_version == "v4" and _scheme != "https"):
+    if api_version == "v4" and host and _scheme != "https":
         return {"success": False, "message": "请选择有效的 API 版本；4.0 必须使用 HTTPS"}
 
     # 保存到配置
@@ -279,18 +305,31 @@ def save_config(body: dict, session: dict = Depends(verify_session), _csrf: None
     _remove_config_key(config._data, "ikuai.port")
     _remove_config_key(config._data, "ikuai.use_https")
 
-    # 只有密码不为空时才更新，写入前加密
-    if password and password != "********":
-        config.set("ikuai.password", encrypt_secret(password))
+    # 只有密码不为空且非脱敏占位符时才更新，写入前加密
+    if body.get("password") and body["password"] != "********":
+        config.set("ikuai.password", encrypt_secret(body["password"]))
 
     config.save()
 
     # 如果启用了配置，测试连接
     if enabled and host and (token if api_version == "v4" else password):
-        service = create_ikuai_service(host=host, port=port, username=username, password=password,
-                                       api_version=api_version, token=token, verify_tls=verify_tls)
-        success, message = service.test_connection()
-        service.close()
+        try:
+            service = create_ikuai_service(
+                host=host,
+                port=port,
+                username=username,
+                password=password,
+                api_version=api_version,
+                token=token,
+                verify_tls=verify_tls,
+            )
+        except ValueError as exc:
+            return {"success": False, "message": f"配置已保存，但连接测试失败：{exc}"}
+
+        try:
+            success, message = service.test_connection()
+        finally:
+            service.close()
 
         if success:
             return {"success": True, "message": "配置已保存，连接测试成功"}
@@ -309,8 +348,10 @@ def export_dns(session: dict = Depends(verify_session), _csrf: None = Depends(ve
     if not service:
         return {"success": False, "message": "爱快 DNS 功能未启用"}
 
-    content = service.export_dns_txt()
-    service.close()
+    try:
+        content = service.export_dns_txt()
+    finally:
+        service.close()
 
     if content is None:
         return {"success": False, "message": "导出失败，请检查爱快路由器连接"}
@@ -336,19 +377,21 @@ async def import_dns(body: dict, session: dict = Depends(verify_session), _csrf:
     if not service:
         return {"success": False, "message": "爱快 DNS 功能未启用"}
 
-    b64_content = body.get("content", "")
-    append = bool(body.get("append", False))
-
-    if not b64_content:
-        return {"success": False, "message": "缺少文件内容（content 字段）"}
-
     try:
-        file_bytes = base64.b64decode(b64_content)
-    except Exception:
-        return {"success": False, "message": "文件内容 Base64 解码失败，请确认格式正确"}
+        b64_content = body.get("content", "")
+        append = bool(body.get("append", False))
 
-    success = service.import_dns_txt(file_bytes, append=append)
-    service.close()
+        if not b64_content:
+            return {"success": False, "message": "缺少文件内容（content 字段）"}
+
+        try:
+            file_bytes = base64.b64decode(b64_content)
+        except Exception:
+            return {"success": False, "message": "文件内容 Base64 解码失败，请确认格式正确"}
+
+        success = service.import_dns_txt(file_bytes, append=append)
+    finally:
+        service.close()
 
     mode = "追加" if append else "覆盖"
     if success:
@@ -369,12 +412,14 @@ def delete_record(body: dict, session: dict = Depends(verify_session), _csrf: No
     if not service:
         return {"success": False, "message": "爱快 DNS 功能未启用"}
 
-    record_id = body.get("id")
-    if record_id is None:
-        return {"success": False, "message": "缺少记录 ID（id 字段）"}
+    try:
+        record_id = body.get("id")
+        if record_id is None:
+            return {"success": False, "message": "缺少记录 ID（id 字段）"}
 
-    success = service.delete_dns_record(record_id)
-    service.close()
+        success = service.delete_dns_record(record_id)
+    finally:
+        service.close()
 
     if success:
         return {"success": True, "message": f"DNS 记录已删除（ID={record_id}）"}
@@ -393,18 +438,19 @@ def toggle_record(body: dict, session: dict = Depends(verify_session), _csrf: No
     if not service:
         return {"success": False, "message": "爱快 DNS 功能未启用"}
 
-    record_id = body.get("id")
-    enable = body.get("enable", True)
+    try:
+        record_id = body.get("id")
+        enable = body.get("enable", True)
 
-    if record_id is None:
-        return {"success": False, "message": "缺少记录 ID（id 字段）"}
+        if record_id is None:
+            return {"success": False, "message": "缺少记录 ID（id 字段）"}
 
-    if enable:
-        success = service.enable_dns_record(record_id)
-    else:
-        success = service.disable_dns_record(record_id)
-
-    service.close()
+        if enable:
+            success = service.enable_dns_record(record_id)
+        else:
+            success = service.disable_dns_record(record_id)
+    finally:
+        service.close()
 
     action = "启用" if enable else "停用"
     if success:

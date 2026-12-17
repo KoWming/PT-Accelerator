@@ -251,6 +251,7 @@ const fetchCfstSettings = async () => {
   cfstForm.download_count = getCfstNumberValue(data.download_count, CFST_DEFAULTS.download_count);
   cfstForm.download_time = toCfstDisplayValue(data.download_time, CFST_DEFAULTS.download_time);
   cfstForm.timeout_seconds = toCfstDisplayValue(getCfstTimeoutValue(data), CFST_DEFAULTS.timeout_seconds);
+  cfstForm.empty_result_retries = toCfstDisplayValue(data.empty_result_retries, CFST_DEFAULTS.empty_result_retries);
   cfstForm.tcp_port = toCfstDisplayValue(data.tcp_port, CFST_DEFAULTS.tcp_port);
   cfstForm.url = toCfstDisplayText(data.url, CFST_DEFAULTS.url);
   cfstForm.httping = Boolean(data.httping);

@@ -130,7 +130,7 @@
 
             <!-- 类型 -->
             <div class="ikuai-dns-col ikuai-dns-col-center">
-              <span class="ikuai-dns-badge">{{ record.type || 'IPv4' }}</span>
+              <span class="ikuai-dns-badge">{{ getRecordTypeLabel(record) }}</span>
             </div>
 
             <!-- 备注 -->
@@ -206,13 +206,22 @@ const emit = defineEmits<{
 // ── 状态判断 ──────────────────────────────────────────────
 const isDisabled = (record: IkuaiDnsRecord): boolean => {
   // 爱快 enabled 字段返回 "yes" = 启用，"no" = 停用
-  // 兼容数字格式：0 = 停用（部分旧固件）
+  // 兼容数字格式（1/0）与布尔值（true/false）
   const v = record.enabled ?? record.state;
   if (v === undefined || v === null) return false;
   const s = String(v).toLowerCase();
-  if (s === 'no') return true;
-  if (s === 'yes') return false;
+  if (s === 'no' || s === 'false') return true;
+  if (s === 'yes' || s === 'true') return false;
   return s === '0';
+};
+
+const getRecordTypeLabel = (record: IkuaiDnsRecord): string => {
+  if (record.type) return String(record.type);
+  const parseType = String(record.parse_type || '').toLowerCase();
+  if (parseType === 'ipv6' || record.is_ipv6 === 1 || record.is_ipv6 === true) {
+    return 'IPv6';
+  }
+  return 'IPv4';
 };
 
 const isToggling = (id: string | number) =>

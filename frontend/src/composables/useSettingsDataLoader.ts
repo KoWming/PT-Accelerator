@@ -313,6 +313,9 @@ export const useSettingsDataLoader = ({
     const ikuaiResponse = await ikuai.getStatus();
     const ikuaiData = (ikuaiResponse.data || {}) as IkuaiStatus & { password?: string };
 
+    ikuaiDnsForm.api_version = ikuaiData.api_version || 'legacy';
+    ikuaiDnsForm.token = ikuaiData.token || '';
+    ikuaiDnsForm.verify_tls = ikuaiData.verify_tls !== false;
     ikuaiDnsForm.enable = Boolean(ikuaiData.enabled);
     ikuaiDnsForm.url = ikuaiData.host || '';
     ikuaiDnsForm.username = ikuaiData.username || 'admin';

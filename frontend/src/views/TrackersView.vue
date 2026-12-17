@@ -128,7 +128,7 @@
                 {{ isBulkOperating ? '处理中…' : '批量加入 Cloudflare 名单' }}
               </button>
               <button type="button" class="tracker-action-btn tracker-action-danger" :disabled="!selectedTrackers.length || isBulkOperating || store.loading" @click="batchDeleteTrackers">批量删除</button>
-              <button type="button" class="tracker-action-btn" :disabled="!selectedTrackers.length || isBulkOperating" @click="selectedTrackerIds = []">取消选择</button>
+              <button type="button" class="tracker-action-btn tracker-action-neutral" :disabled="!selectedTrackers.length || isBulkOperating" @click="selectedTrackerIds = []">取消选择</button>
             </div>
             <div v-if="store.loading" class="workspace-empty trackers-loading">
               <div class="spinner-border text-primary" role="status">
@@ -836,6 +836,23 @@ const getCloudflareTrackerIp = (domain: string): string => {
   gap: 0.75rem;
   padding: 0.8rem 0.9rem;
   border-bottom: 1px solid rgba(161, 172, 184, 0.12);
+}
+
+.tracker-bulk-toolbar .tracker-action-btn {
+  flex: 0 0 auto;
+  padding: 0.38rem 0.78rem;
+}
+
+.tracker-action-neutral {
+  background: color-mix(in srgb, var(--bg-surface-alt) 88%, transparent);
+  border-color: rgba(161, 172, 184, 0.16);
+  color: color-mix(in srgb, var(--text-heading) 74%, var(--text-muted));
+}
+
+.tracker-action-neutral:hover:not(:disabled),
+.tracker-action-neutral:focus-visible:not(:disabled) {
+  background: var(--bg-hover, rgba(161, 172, 184, 0.12));
+  border-color: rgba(161, 172, 184, 0.28);
 }
 
 .tracker-select-all,

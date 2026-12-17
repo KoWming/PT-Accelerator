@@ -35,8 +35,8 @@ export interface IkuaiDnsRecord {
     src_addr?: string;
     /** 备注 */
     comment?: string;
-    /** "yes"=启用 "no"=停用（爱快字段，部分旧固件也可能返回 1/0） */
-    enabled?: number | string;
+    /** "yes"=启用 "no"=停用（爱快字段，兼容 1/0 或 boolean） */
+    enabled?: boolean | number | string;
     [key: string]: any;
 }
 

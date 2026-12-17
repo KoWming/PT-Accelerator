@@ -148,3 +148,35 @@ def test_legacy_factory_and_https_requirement():
     legacy.close()
     with pytest.raises(ValueError):
         create_ikuai_service(host="http://router.test", api_version="v4", token="test")
+
+
+def test_readback_normalizes_domain_and_ipv6():
+    records = []
+
+    def handle(request):
+        if request.method == "GET":
+            return httpx.Response(200, json={"code": 0, "results": {"data": records, "total": len(records)}})
+        if request.method == "POST":
+            payload = json.loads(request.content)
+            records.append({
+                "id": 1,
+                "domain": payload["domain"].upper() + ".",
+                "dns_addr": "2001:0db8:0000:0000:0000:0000:0000:0001",
+                "parse_type": "ipv6",
+                "enabled": True,
+                "comment": payload["comment"],
+            })
+            return httpx.Response(200, json={"code": 0})
+        raise AssertionError(f"Unexpected method {request.method}")
+
+    service = IkuaiV4Service("https://router.test", "test-token")
+    service.close()
+    service._session = httpx.Client(
+        transport=httpx.MockTransport(handle),
+        base_url="https://router.test",
+        headers={"Authorization": "Bearer test-token"},
+    )
+    try:
+        assert service.sync_hosts_to_dns([{"domain": "Tracker.Example.Test", "ip": "2001:db8::1"}])
+    finally:
+        service.close()

@@ -82,7 +82,7 @@
               </div>
               <div class="settings-field-card settings-field-card-full">
                 <label class="form-label settings-form-label">爱快路由器地址</label>
-                <input type="text" class="form-control settings-standalone-input" :value="ikuaiDnsForm.url" placeholder="http://192.168.1.1" @input="updateField('url', ($event.target as HTMLInputElement).value)">
+                <input type="text" class="form-control settings-standalone-input" :value="ikuaiDnsForm.url" :placeholder="ikuaiDnsForm.api_version === 'v4' ? 'https://192.168.1.1' : 'http://192.168.1.1'" @input="updateField('url', ($event.target as HTMLInputElement).value)">
               </div>
               <div v-if="ikuaiDnsForm.api_version === 'legacy'" class="settings-field-card ikuai-credential-field">
                 <label class="form-label settings-form-label">用户名</label>
