@@ -45,22 +45,13 @@ const handleGuestOnlyRoute = (to: RouteLocationNormalized, authStore: ReturnType
   return false;
 };
 
-const handleProtectedRoute = async (to: RouteLocationNormalized, authStore: ReturnType<typeof useAuthStore>, next: NavigationGuardNext) => {
+const handleProtectedRoute = (to: RouteLocationNormalized, authStore: ReturnType<typeof useAuthStore>, next: NavigationGuardNext) => {
   if (!to.meta.requiresAuth) {
     return false;
   }
 
   if (authStore.isAuthenticated) {
     return false;
-  }
-
-  try {
-    await authStore.checkAuth();
-    if (authStore.isAuthenticated) {
-      return false;
-    }
-  } catch {
-    // ignore and fall through to login redirect
   }
 
   next({
@@ -84,7 +75,7 @@ export const registerRouterGuards = (router: Router) => {
       return;
     }
 
-    if (await handleProtectedRoute(to, authStore, next)) {
+    if (handleProtectedRoute(to, authStore, next)) {
       return;
     }
 

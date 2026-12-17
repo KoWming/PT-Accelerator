@@ -41,15 +41,15 @@ BINARY_NAME = "cfst"          # 当前版本名称
 BINARY_NAME_LEGACY = "CloudflareST"  # 旧版本名称（兼容）
 
 # 平台到下载文件名的映射（v2.x 版本后改为 cfst 前缀）
+# 注意：架构名与 _normalize_arch() 输出保持一致（AMD64 / ARM64 / ARM）
 PLATFORM_FILES = {
     ("Windows", "AMD64"): ("cfst_windows_amd64.zip", "zip"),
-    ("Windows", "x86_64"): ("cfst_windows_amd64.zip", "zip"),
-    ("Darwin", "x86_64"): ("cfst_darwin_amd64.zip", "zip"),
-    ("Darwin", "arm64"): ("cfst_darwin_arm64.zip", "zip"),
-    ("Linux", "x86_64"): ("cfst_linux_amd64.tar.gz", "tar.gz"),
-    ("Linux", "amd64"): ("cfst_linux_amd64.tar.gz", "tar.gz"),
-    ("Linux", "aarch64"): ("cfst_linux_arm64.tar.gz", "tar.gz"),
-    ("Linux", "arm64"): ("cfst_linux_arm64.tar.gz", "tar.gz"),
+    ("Windows", "ARM64"): ("cfst_windows_arm64.zip", "zip"),
+    ("Darwin", "AMD64"): ("cfst_darwin_amd64.zip", "zip"),
+    ("Darwin", "ARM64"): ("cfst_darwin_arm64.zip", "zip"),
+    ("Linux", "AMD64"): ("cfst_linux_amd64.tar.gz", "tar.gz"),
+    ("Linux", "ARM64"): ("cfst_linux_arm64.tar.gz", "tar.gz"),
+    ("Linux", "ARM"): ("cfst_linux_arm7.tar.gz", "tar.gz"),
 }
 
 
@@ -205,17 +205,51 @@ class CfstInstaller:
                 os.remove(dest_path)
             return False
 
+    @staticmethod
+    def _is_safe_member_path(member_name: str, target_dir: str) -> bool:
+        """校验压缩包成员路径是否安全（防 Zip Slip / Tar Slip 路径遍历）。"""
+        if not member_name:
+            return False
+        normalized = member_name.replace("\\", "/")
+        if normalized.startswith("/") or re.match(r"^[A-Za-z]:", normalized):
+            return False
+        parts = [p for p in normalized.split("/") if p]
+        if any(p == ".." for p in parts):
+            return False
+        base = os.path.realpath(target_dir)
+        dest = os.path.realpath(os.path.join(base, *parts)) if parts else base
+        return dest == base or dest.startswith(base + os.sep)
+
     def _extract_file(self, archive_path: str, fmt: str) -> bool:
-        """解压文件"""
+        """安全解压文件（逐成员校验路径遍历与软硬链接）。"""
         try:
             logger.info(f"正在解压：{archive_path}")
+            os.makedirs(self._base_dir, exist_ok=True)
 
             if fmt == "zip":
                 with zipfile.ZipFile(archive_path, "r") as zf:
-                    zf.extractall(self._base_dir)
+                    for member in zf.infolist():
+                        # 拒绝软链接（POSIX symlink mode 0o120000）
+                        mode = (member.external_attr >> 16) & 0o170000
+                        if mode == stat.S_IFLNK:
+                            raise ValueError(f"拒绝解压包含符号链接的 ZIP 成员: {member.filename!r}")
+                        if not self._is_safe_member_path(member.filename, self._base_dir):
+                            raise ValueError(f"拒绝解压不安全的 ZIP 成员路径: {member.filename!r}")
+                    for member in zf.infolist():
+                        zf.extract(member, self._base_dir)
             elif fmt == "tar.gz":
                 with tarfile.open(archive_path, "r:gz") as tf:
-                    tf.extractall(self._base_dir)
+                    members = tf.getmembers()
+                    for member in members:
+                        if member.issym() or member.islnk() or member.isdev():
+                            raise ValueError(f"拒绝解压包含链接或设备文件的 TAR 成员: {member.name!r}")
+                        if not self._is_safe_member_path(member.name, self._base_dir):
+                            raise ValueError(f"拒绝解压不安全的 TAR 成员路径: {member.name!r}")
+                    try:
+                        tf.extractall(self._base_dir, members=members, filter="data")
+                    except TypeError:
+                        # 兼容 Python < 3.12
+                        tf.extractall(self._base_dir, members=members)
             else:
                 logger.error(f"不支持的压缩格式：{fmt}")
                 return False

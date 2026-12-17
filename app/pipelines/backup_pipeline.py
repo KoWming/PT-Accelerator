@@ -43,28 +43,40 @@ class BackupPipeline:
             result["file_path"] = backup_result.get("file_path", "")
             logger.info(f"本地备份已创建：{result['file_path']}")
 
-            # Step 2: 上传到 WebDAV（在独立线程中安全执行异步方法）
-            upload_result = {}
+            # Step 2: 仅在启用 WebDAV 时上传（在独立线程中安全执行异步方法）
+            cfg = backup_service.get_config()
+            if cfg.get("webdav_enabled") and cfg.get("webdav_url"):
+                upload_holder: dict = {}
 
-            def _upload_target():
-                loop = asyncio.new_event_loop()
-                asyncio.set_event_loop(loop)
-                try:
-                    upload_result["value"] = loop.run_until_complete(
-                        backup_service.upload_to_webdav(result["backup_id"])
-                    )
-                finally:
-                    loop.close()
+                def _upload_target():
+                    loop = asyncio.new_event_loop()
+                    asyncio.set_event_loop(loop)
+                    try:
+                        upload_holder["value"] = loop.run_until_complete(
+                            backup_service.upload_to_webdav(result["backup_id"])
+                        )
+                    except Exception as exc:
+                        upload_holder["error"] = str(exc)
+                    finally:
+                        loop.close()
 
-            t = threading.Thread(target=_upload_target, daemon=True)
-            t.start()
-            t.join()
-            upload_result = upload_result.get("value", {})
-            result["uploaded"] = upload_result.get("success", False)
-            if not result["uploaded"]:
-                logger.warning(f"WebDAV 上传失败：{upload_result.get('message', '')}")
+                t = threading.Thread(target=_upload_target, daemon=True)
+                t.start()
+                t.join()
+                if "error" in upload_holder:
+                    err_msg = upload_holder["error"]
+                    result["uploaded"] = False
+                    result["errors"].append(f"WebDAV 上传异常：{err_msg}")
+                    logger.warning(f"WebDAV 上传异常：{err_msg}")
+                else:
+                    upload_result = upload_holder.get("value", {})
+                    result["uploaded"] = bool(upload_result.get("success", False))
+                    if not result["uploaded"]:
+                        logger.warning(f"WebDAV 上传失败：{upload_result.get('message', '')}")
+                    else:
+                        logger.info("备份已上传到 WebDAV")
             else:
-                logger.info("备份已上传到 WebDAV")
+                logger.info("WebDAV 未启用或未配置地址，跳过远程上传，仅保留本地备份")
 
             # Step 3: 发送通知
             self._send_notification(result)

@@ -67,9 +67,9 @@ export const hosts = {
     getContent: () =>
         api.get<{ content: string }>('/hosts/content'),
 
-    // 保存 Hosts 文件内容
+    // 保存 Hosts 文件内容（使用 JSON 请求体）
     saveContent: (content: string) =>
-        api.put('/hosts/content', null, { params: { content } }),
+        api.put('/hosts/content', { content }),
 
     // ==================== 手动刷新 ====================
 

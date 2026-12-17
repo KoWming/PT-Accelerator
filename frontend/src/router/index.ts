@@ -85,8 +85,7 @@ const router = createRouter({
 
                 {
                     path: 'settings/mihosts',
-                    name: 'settings-mihosts',
-                    component: () => import('@/views/MiHostsView.vue'),
+                    redirect: { path: '/settings/ikuai-dns', query: { tab: 'mihosts' } },
                 },
 
             ],

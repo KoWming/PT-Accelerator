@@ -65,7 +65,10 @@ class CfstService:
 
     @property
     def csv_results_file(self) -> Path:
-        return self._get_default_result_file(self.get_binary())
+        try:
+            return self._get_default_result_file(self.get_binary())
+        except RuntimeError:
+            return (Path(self._installer._base_dir) / "result.csv").resolve()
 
 
     def get_binary(self) -> Path:
@@ -162,6 +165,23 @@ class CfstService:
         return " ".join(normalized)
 
     @staticmethod
+    def validate_additional_args(additional_args: str) -> list[str]:
+        """解析并校验 CFST 附加参数（适配当前系统引号语义，禁止 -o/--output 覆写路径）。"""
+        raw = str(additional_args or "").strip()
+        if not raw:
+            return []
+        try:
+            tokens = shlex.split(raw, posix=(os.name != "nt"))
+        except ValueError as exc:
+            raise ValueError(f"附加参数引号格式错误: {exc}") from exc
+
+        for token in tokens:
+            lower = token.strip().lower()
+            if lower in ("-o", "--output") or lower.startswith("-o=") or lower.startswith("--output="):
+                raise ValueError("附加参数不允许指定 -o / --output 输出路径，以免覆盖系统文件或影响结果解析")
+        return tokens
+
+    @staticmethod
     def _build_command(binary_path: Path, runtime_config: dict) -> list[str]:
         cmd = [str(binary_path)]
 
@@ -214,7 +234,7 @@ class CfstService:
         if runtime_config["debug"]:
             cmd.append("-debug")
         if runtime_config["additional_args"]:
-            cmd.extend(shlex.split(str(runtime_config["additional_args"]), posix=False))
+            cmd.extend(CfstService.validate_additional_args(str(runtime_config["additional_args"])))
 
         return cmd
 
@@ -378,6 +398,12 @@ class CfstService:
 
     def run(self) -> str:
         """启动后台 CFST 测速任务，并返回任务 ID。"""
+        # 启动前先校验二进制与附加参数，避免先置 _running=True 后抛异常导致永久卡死
+        binary_path = self.get_binary()
+        runtime_config = self.get_runtime_config()
+        self.validate_additional_args(str(runtime_config.get("additional_args") or ""))
+        result_file = self._get_default_result_file(binary_path)
+
         with self._lock:
             if self._running:
                 raise RuntimeError(f"CFST 正在运行中（task_id={self._task_id}）")
@@ -391,11 +417,16 @@ class CfstService:
             self._status_message = "测速进行中"
             self._results = []
 
-        self.csv_results_file.parent.mkdir(parents=True, exist_ok=True)
-        worker = threading.Thread(target=self._run_sync, name=f"cfst-{task_id}", daemon=True)
+        try:
+            result_file.parent.mkdir(parents=True, exist_ok=True)
+            worker = threading.Thread(target=self._run_sync, name=f"cfst-{task_id}", daemon=True)
+            worker.start()
+        except Exception:
+            with self._lock:
+                self._running = False
+                self._status_message = "启动失败"
+            raise
 
-
-        worker.start()
         logger.info(f"CFST 后台任务已启动：{task_id}")
         return task_id
 

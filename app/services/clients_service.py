@@ -194,12 +194,31 @@ class ClientsService:
                 return i, item
         return None
 
-    def _find_by_key(self, client_type: str, host: str, port: int) -> Optional[tuple[int, dict]]:
-        """根据 type+host+port 查找客户端"""
+    @staticmethod
+    def _resolve_secret_update(new_value: Optional[str], existing_encrypted: str) -> str:
+        """更新凭据字段：未传（None）或脱敏掩码（********）时保留已有密文，不覆盖。"""
+        if new_value is None or new_value == "********":
+            return existing_encrypted or ""
+        if not new_value:
+            return ""
+        return encrypt_secret(new_value)
+
+    def _find_by_key(
+        self,
+        client_type: str,
+        host: str,
+        port: int,
+        exclude_id: Optional[str] = None,
+    ) -> Optional[tuple[int, dict]]:
+        """根据 type+归一化host+port 查找客户端"""
         items = self._get_items()
-        key = f"{client_type}:{host.strip().lower()}:{port}"
+        _, target_host_clean, _ = _parse_host(host)
+        key = f"{client_type}:{target_host_clean.strip().lower()}:{port}"
         for i, item in enumerate(items):
-            item_key = f"{item.get('type')}:{item.get('host', '').strip().lower()}:{item.get('port')}"
+            if exclude_id and item.get("id") == exclude_id:
+                continue
+            _, item_host_clean, _ = _parse_host(str(item.get("host", "") or ""))
+            item_key = f"{item.get('type')}:{item_host_clean.strip().lower()}:{item.get('port')}"
             if item_key == key:
                 return i, item
         return None
@@ -264,8 +283,8 @@ class ClientsService:
                 host=host_for_save,
                 port=port_for_save,
                 username=username,
-                password=encrypt_secret(password),
-                apikey=encrypt_secret(apikey or item.get("apikey", "")),
+                password=self._resolve_secret_update(password if password else None, item.get("password", "")),
+                apikey=self._resolve_secret_update(apikey if apikey else None, item.get("apikey", "")),
                 version=version or item.get("version"),
             )
             items[idx] = updated_item
@@ -317,15 +336,25 @@ class ClientsService:
         next_name = name.strip() if name is not None else str(item.get("name") or "").strip()
         next_host = item.get("host", "")
         next_port = item.get("port")
+        _, next_host_clean, _ = _parse_host(str(next_host or ""))
 
         if host is not None or port is not None:
             input_host = host if host is not None else item.get("host", "")
             input_port = port if port is not None else item.get("port")
-            next_host, next_port, _ = _normalize_host_and_port(input_host, input_port)
+            next_host, next_port, next_host_clean = _normalize_host_and_port(input_host, input_port)
+
+        duplicate = self._find_by_key(
+            str(item.get("type", "")),
+            next_host_clean,
+            int(next_port),
+            exclude_id=client_id,
+        )
+        if duplicate:
+            raise ValueError(f"下载器已存在: {item.get('type')}@{next_host_clean}:{next_port}")
 
         next_username = username if username is not None else item.get("username", "")
-        next_password = password if password is not None else item.get("password", "")
-        next_apikey = apikey if apikey is not None else item.get("apikey", "")
+        next_password = self._resolve_secret_update(password, item.get("password", ""))
+        next_apikey = self._resolve_secret_update(apikey, item.get("apikey", ""))
         next_enabled = enabled if enabled is not None else item.get("enabled", True)
         next_version = version if version is not None else item.get("version")
 
@@ -337,8 +366,8 @@ class ClientsService:
             host=next_host,
             port=next_port,
             username=str(next_username),
-            password=encrypt_secret(str(next_password)),
-            apikey=encrypt_secret(str(next_apikey)),
+            password=next_password,
+            apikey=next_apikey,
             version=str(next_version) if next_version else None,
         )
 
@@ -413,9 +442,21 @@ class ClientsService:
         username: str = "",
         password: str = "",
         apikey: str = "",
+        client_id: Optional[str] = None,
     ) -> dict:
-        """使用提供的配置测试连接（不保存）。"""
+        """使用提供的配置测试连接（不保存）。支持传入 client_id 复用已保存的加密凭据。"""
         from app.services.torrent_service import create_client
+
+        effective_password = password
+        effective_apikey = apikey
+        if client_id:
+            existing = self._find_by_id(client_id)
+            if existing:
+                _, stored = existing
+                if not effective_password or effective_password == "********":
+                    effective_password = decrypt_secret(stored.get("password", ""))
+                if not effective_apikey or effective_apikey == "********":
+                    effective_apikey = decrypt_secret(stored.get("apikey", ""))
 
         try:
             client = create_client(
@@ -423,8 +464,8 @@ class ClientsService:
                 host=host,
                 port=port,
                 username=username,
-                password=password,
-                apikey=apikey,
+                password=effective_password,
+                apikey=effective_apikey,
             )
             connected = client.ping()
             if connected:
@@ -473,6 +514,7 @@ class ClientsService:
                     port=item["port"],
                     username=item.get("username", ""),
                     password=decrypt_secret(item.get("password", "")),
+                    apikey=decrypt_secret(item.get("apikey", "")),
                 )
                 urls = client.get_trackers()
                 normalized_targets = {

@@ -6,7 +6,7 @@ API 列表：
     POST /api/logs/clear    - 清空日志（需登录）
 """
 import os
-from fastapi import APIRouter, Depends, Query
+from fastapi import APIRouter, Depends, HTTPException, Query
 
 from app.auth import verify_session, verify_csrf_token
 from app.models import ApiResponse
@@ -60,4 +60,4 @@ async def clear_logs(
         return ApiResponse(message="日志已清空").model_dump()
     except Exception as e:
         logger.error(f"清空日志失败：{e}")
-        return ApiResponse(message="清空失败", code=1).model_dump()
+        raise HTTPException(status_code=500, detail=f"清空日志失败：{e}")

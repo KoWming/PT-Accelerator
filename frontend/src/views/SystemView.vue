@@ -128,22 +128,13 @@ onMounted(async () => {
 });
 </script>
 
-<style>
-body:not(.dark-mode) input.form-control::placeholder {
-  color: #cbd5e1 !important;
-  opacity: 1 !important;
+<style scoped>
+:deep(input.form-control::placeholder) {
+  color: #cbd5e1;
+  opacity: 1;
 }
-body:not(.dark-mode) input.form-control::-webkit-input-placeholder {
-  color: #cbd5e1 !important;
-  opacity: 1 !important;
-}
-
-input.form-control::placeholder {
-  color: #cbd5e1 !important;
-  opacity: 1 !important;
-}
-input.form-control::-webkit-input-placeholder {
-  color: #cbd5e1 !important;
-  opacity: 1 !important;
+:deep(input.form-control::-webkit-input-placeholder) {
+  color: #cbd5e1;
+  opacity: 1;
 }
 </style>

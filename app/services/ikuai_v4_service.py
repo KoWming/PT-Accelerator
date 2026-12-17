@@ -205,5 +205,5 @@ def create_ikuai_service(*, host: str, port=None, username="admin", password="",
     if api_version != "legacy":
         raise ValueError("不支持的爱快 API 版本")
     service = IkuaiService()
-    service.init_config(host=host, port=port, username=username, password=password)
+    service.init_config(host=host, port=port, username=username, password=password, verify_tls=verify_tls)
     return service

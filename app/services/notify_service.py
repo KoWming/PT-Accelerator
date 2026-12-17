@@ -2,7 +2,7 @@
 通知渠道服务
 
 通知渠道配置存储在 config.notify.channels。
-支持类型定义来自 frontend/src/shared/notify-meta.json，确保前后端通知元数据保持一致。
+支持类型定义优先读取后端内置 app/utils/notify-meta.json（并与 frontend/src/utils/notify-meta.json 保持同步）。
 """
 import hashlib
 import json
@@ -31,7 +31,11 @@ from app.utils.notify_channels.webhook import WebhookChannel
 
 logger = get_logger(__name__)
 
-NOTIFY_META_PATH = Path(__file__).resolve().parents[2] / "frontend" / "src" / "utils" / "notify-meta.json"
+_BACKEND_NOTIFY_META_PATH = Path(__file__).resolve().parents[1] / "utils" / "notify-meta.json"
+_FRONTEND_NOTIFY_META_PATH = Path(__file__).resolve().parents[2] / "frontend" / "src" / "utils" / "notify-meta.json"
+NOTIFY_META_PATH = (
+    _BACKEND_NOTIFY_META_PATH if _BACKEND_NOTIFY_META_PATH.exists() else _FRONTEND_NOTIFY_META_PATH
+)
 with NOTIFY_META_PATH.open("r", encoding="utf-8") as f:
     NOTIFY_META = json.load(f)
 

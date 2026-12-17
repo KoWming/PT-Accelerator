@@ -39,9 +39,9 @@ const pageTitle = computed(() => {
     case 'settings-cfst':
       return '测速设置';
     case 'settings-ikuai-dns':
-      return '爱快DNS同步';
-
-
+      return '远程同步管理';
+    case 'settings-about':
+      return '关于';
     case 'settings':
       return '系统设置';
     default:

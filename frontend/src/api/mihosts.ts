@@ -58,6 +58,10 @@ export const mihosts = {
   getStatus: () =>
     api.get<MiHostsStatus>('/mihosts/status'),
 
+  // 保存配置（专用加密接口）
+  save: (data: Partial<MiHostsConfig>) =>
+    api.post<MiHostsActionResult>('/mihosts/save', data),
+
   // 测试连接
   test: (data?: Partial<MiHostsConfig>) =>
     api.post<MiHostsActionResult>('/mihosts/test', data || {}),

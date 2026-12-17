@@ -1,7 +1,7 @@
 # PT-Accelerator Dockerfile
 # 多架构构建：amd64 + arm64
 
-FROM node:24-slim AS frontend-builder
+FROM --platform=$BUILDPLATFORM node:24-slim AS frontend-builder
 
 WORKDIR /frontend
 
@@ -29,8 +29,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-# 复制应用代码
-COPY . .
+# 仅复制后端运行所需代码（避免将 frontend 源码及开发文件打入生产镜像）
+COPY main.py version.py ./
+COPY app ./app
 
 # 复制前端构建产物
 COPY --from=frontend-builder /frontend/dist ./dist

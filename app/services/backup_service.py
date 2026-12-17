@@ -6,6 +6,7 @@
 import hashlib
 import os
 import shutil
+import stat
 import zipfile
 import httpx
 from datetime import datetime
@@ -20,10 +21,19 @@ from app.utils.secret_crypto import encrypt_secret, decrypt_secret
 
 logger = get_logger(__name__)
 
-# 默认备份文件列表
+# 默认备份文件列表（包含主配置、Tracker 列表与 Hosts 历史）
 DEFAULT_BACKUP_FILES = [
     "config/config.yaml",
+    "config/trackers.yaml",
+    "config/hosts_history.yaml",
 ]
+
+# 允许恢复的配置文件白名单（防止覆写 .secret_key / .auth_initialized / .admin_reset_token 等敏感文件）
+ALLOWED_RESTORE_FILES = {
+    "config.yaml",
+    "trackers.yaml",
+    "hosts_history.yaml",
+}
 
 
 class BackupService:
@@ -240,7 +250,7 @@ class BackupService:
             cfg["webdav_url"] = webdav_url.strip().rstrip("/")
         if webdav_username is not None:
             cfg["webdav_username"] = webdav_username
-        if webdav_password is not None and webdav_password != "":
+        if webdav_password is not None and webdav_password not in ("", "********"):
             cfg["webdav_password"] = encrypt_secret(webdav_password)  # 加密后存储
         if webdav_path is not None and webdav_path != "":
             cfg["webdav_path"] = webdav_path.strip()
@@ -460,28 +470,72 @@ class BackupService:
         target = os.path.realpath(os.path.join(extract_dir, member_name))
         return target.startswith(safe_base + os.sep) or target == safe_base
 
+    @staticmethod
+    def _has_undecryptable_secrets(data: object) -> bool:
+        """检查恢复后的配置中是否存在无法用当前密钥解密的 enc: 密文。"""
+        if isinstance(data, dict):
+            return any(BackupService._has_undecryptable_secrets(v) for v in data.values())
+        if isinstance(data, list):
+            return any(BackupService._has_undecryptable_secrets(v) for v in data)
+        if isinstance(data, str) and data.startswith("enc:"):
+            try:
+                decrypted = decrypt_secret(data)
+                return decrypted == data
+            except Exception:
+                return True
+        return False
+
     def _restore_zip(self, zip_path: str) -> dict:
         extract_dir = "config/restore_temp"
         if os.path.exists(extract_dir):
             shutil.rmtree(extract_dir)
         os.makedirs(extract_dir, exist_ok=True)
 
-        with zipfile.ZipFile(zip_path, "r") as zf:
-            # 安全解压：逐成员校验路径，拒绝 Zip Slip 攻击
-            for member in zf.infolist():
-                if not self._is_safe_zip_member(member.filename, extract_dir):
-                    logger.warning(f"备份恢复：跳过不安全的 ZIP 成员路径：{member.filename!r}")
-                    continue
-                zf.extract(member, extract_dir)
+        restored_files: list[str] = []
+        try:
+            with zipfile.ZipFile(zip_path, "r") as zf:
+                # 安全解压：逐成员校验路径与符号链接，拒绝 Zip Slip 攻击
+                for member in zf.infolist():
+                    mode = (member.external_attr >> 16) & 0o170000
+                    if mode == stat.S_IFLNK:
+                        logger.warning(f"备份恢复：跳过符号链接 ZIP 成员：{member.filename!r}")
+                        continue
+                    if not self._is_safe_zip_member(member.filename, extract_dir):
+                        logger.warning(f"备份恢复：跳过不安全的 ZIP 成员路径：{member.filename!r}")
+                        continue
+                    zf.extract(member, extract_dir)
 
-        for root, _, files in os.walk(extract_dir):
-            for fname in files:
-                src = os.path.join(root, fname)
-                dst = os.path.join("config", fname)
-                shutil.copy2(src, dst)
+            os.makedirs("config", exist_ok=True)
+            for root, _, files in os.walk(extract_dir):
+                for fname in files:
+                    if fname not in ALLOWED_RESTORE_FILES:
+                        logger.warning(f"备份恢复：跳过不在允许列表内的文件：{fname!r}")
+                        continue
+                    src = os.path.join(root, fname)
+                    dst = os.path.join("config", fname)
+                    shutil.copy2(src, dst)
+                    restored_files.append(fname)
+        finally:
+            if os.path.exists(extract_dir):
+                shutil.rmtree(extract_dir)
 
-        shutil.rmtree(extract_dir)
-        return {"success": True, "message": "备份已恢复，请重启应用"}
+        if not restored_files:
+            return {"success": False, "message": "备份文件中不包含允许恢复的有效配置文件"}
+
+        # 重载内存配置并检测跨密钥环境的密文可读性
+        key_mismatch = False
+        if "config.yaml" in restored_files:
+            try:
+                from app.config import config
+                config.reload()
+                key_mismatch = self._has_undecryptable_secrets(config.get_all())
+            except Exception as e:
+                logger.warning(f"备份恢复后重载配置失败：{e}")
+
+        msg = f"备份已恢复（{', '.join(sorted(restored_files))}），建议重启应用以确保全部调度与服务生效"
+        if key_mismatch:
+            msg += "；检测到部分加密凭据无法用当前密钥解密，请同步原 APP_SECRET_KEY / config/.secret_key 或重新填写相关密码"
+        return {"success": True, "message": msg, "restored_files": sorted(restored_files), "key_mismatch": key_mismatch}
 
     async def restore_backup(self, backup_id: str) -> dict:
         """从本地或远程备份恢复。"""

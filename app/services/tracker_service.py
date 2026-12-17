@@ -133,13 +133,13 @@ class TrackerService:
         return self._get_items().copy()
 
     def list_enabled_cloudflare(self) -> list[dict]:
-        """列出所有已启用且判定为 Cloudflare 的 tracker（同时检查白名单）"""
+        """列出所有已启用且判定为 Cloudflare 的 tracker（同时检查精确与主域名白名单）"""
         whitelist = cloudflare_detector._get_whitelist()
         return [
             t for t in self._get_items()
             if t.get("enabled", True) and (
                 t.get("is_cloudflare", False)
-                or _extract_host(t.get("url", "")) in whitelist
+                or cloudflare_detector.is_whitelisted(t.get("url", ""), whitelist=whitelist)
             )
         ]
 
@@ -260,18 +260,32 @@ class TrackerService:
         logger.info(f"Tracker 已全部清空：数量={cleared_count}")
         return cleared_count
 
-    def sync_cloudflare_flags(self) -> int:
-        """根据当前 Cloudflare 域名白名单同步 tracker 的 is_cloudflare 字段（无网络检测）。"""
+    def sync_cloudflare_flags(self, removed_domains: set[str] | None = None) -> int:
+        """根据当前 Cloudflare 域名白名单同步 tracker 的 is_cloudflare 字段（支持主域名与移除回退，无网络检测）。"""
         whitelist = cloudflare_detector._get_whitelist()
+        removed_normalized = {
+            cloudflare_detector._domain_without_port(cloudflare_detector._normalize_domain(d))
+            for d in (removed_domains or set())
+            if cloudflare_detector._normalize_domain(d)
+        }
         items = self._get_items()
         if not items:
             return 0
 
         changed = 0
         for item in items:
-            host = _extract_host(item.get("url", ""))
-            if host in whitelist and not item.get("is_cloudflare", False):
+            url = item.get("url", "")
+            in_whitelist = cloudflare_detector.is_whitelisted(url, whitelist=whitelist)
+            if in_whitelist and not item.get("is_cloudflare", False):
                 item["is_cloudflare"] = True
+                changed += 1
+            elif (
+                not in_whitelist
+                and removed_normalized
+                and item.get("is_cloudflare", False)
+                and cloudflare_detector.is_whitelisted(url, whitelist=removed_normalized)
+            ):
+                item["is_cloudflare"] = False
                 changed += 1
 
         if changed:

@@ -21,6 +21,7 @@ interface UseSettingsBackupActionsOptions {
   toast: {
     success: (message: string) => void;
     error: (message: string) => void;
+    warning?: (message: string) => void;
   };
   confirm: (message: string, title?: string) => Promise<boolean>;
   ensurePageDataReady: (section: SettingPageKey) => Promise<void>;
@@ -142,12 +143,21 @@ export const useSettingsBackupActions = ({
 
     restoringBackup.value = true;
     try {
-      await backup.restore(bak.id);
-      toast.success('恢复成功');
+      const response = await backup.restore(bak.id);
+      const restoreData = response.data || {};
+      const restoreMessage = restoreData.message || `${backupSource}备份 ${backupName} 已恢复，当前分区数据已重新加载。`;
+      if (restoreData.key_mismatch && toast.warning) {
+        toast.warning(restoreMessage);
+      } else {
+        toast.success(restoreData.message || '恢复成功');
+      }
       showBackupModal.value = false;
       markPageDataStale(activeSection);
       await ensurePageDataReady(activeSection);
-      setPageStatusBanner('备份已恢复', `${backupSource}备份 ${backupName} 已恢复，当前分区数据已重新加载。`);
+      setPageStatusBanner(
+        restoreData.key_mismatch ? '备份已恢复（需注意密钥）' : '备份已恢复',
+        restoreMessage
+      );
     } catch (e: any) {
       const message = getErrorMessage(e, '恢复失败');
       setPageStatusBanner('备份恢复失败', message, 'error');

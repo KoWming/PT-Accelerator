@@ -112,10 +112,33 @@ api.interceptors.response.use(
         // 401 未授权
         if (error.response?.status === 401 && shouldRedirectToLogin(error)) {
             window.location.href = '/login';
+            return Promise.reject(error);
         }
-        // 403 禁止访问
-        if (error.response?.status === 403) {
-            window.location.href = '/login';
+        // 403 CSRF Token 失效或缺失：刷新 Token 后自动重试一次，不强制踢回登录页
+        const originalRequest = error.config as (InternalAxiosRequestConfig & { _csrfRetried?: boolean }) | undefined;
+        const detail = String(error.response?.data?.detail || '');
+        if (
+            error.response?.status === 403 &&
+            originalRequest &&
+            !originalRequest._csrfRetried &&
+            detail.includes('CSRF')
+        ) {
+            originalRequest._csrfRetried = true;
+            try {
+                const token = await fetchCsrfToken();
+                if (token) {
+                    if (originalRequest.headers instanceof AxiosHeaders) {
+                        originalRequest.headers.set('X-CSRF-Token', token);
+                    } else {
+                        const headers = AxiosHeaders.from(originalRequest.headers);
+                        headers.set('X-CSRF-Token', token);
+                        originalRequest.headers = headers;
+                    }
+                    return api.request(originalRequest);
+                }
+            } catch {
+                // 刷新失败则按原始 403 抛出
+            }
         }
         return Promise.reject(error);
     }

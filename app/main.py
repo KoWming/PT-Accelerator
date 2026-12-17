@@ -15,6 +15,7 @@ FastAPI 应用入口
   python main.py        # 从项目根目录启动（唯一入口）
 """
 import os
+import threading
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -23,13 +24,20 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from starlette.staticfiles import StaticFiles
 
-# CORS 来源白名单（本地 SPA + Docker 端口映射场景）
-# 生产部署时，如有自定义域名，请将其追加到此列表
+# CORS 来源白名单（本地 SPA + Docker 端口映射场景，动态适配 APP_PORT）
+# 生产部署时，如有自定义域名，请通过环境变量 CORS_ORIGINS（逗号分隔）追加
+_APP_PORT = str(os.environ.get("APP_PORT", "23333") or "23333").strip()
 _CORS_ALLOW_ORIGINS = [
-    "http://localhost:23333",
-    "http://127.0.0.1:23333",
-    "http://0.0.0.0:23333",
+    f"http://localhost:{_APP_PORT}",
+    f"http://127.0.0.1:{_APP_PORT}",
+    f"http://0.0.0.0:{_APP_PORT}",
 ]
+if _APP_PORT != "23333":
+    _CORS_ALLOW_ORIGINS.extend([
+        "http://localhost:23333",
+        "http://127.0.0.1:23333",
+        "http://0.0.0.0:23333",
+    ])
 # 若环境变量 CORS_ORIGINS 提供了额外来源（逗号分隔），则合并
 _extra_origins = os.environ.get("CORS_ORIGINS", "")
 if _extra_origins:
@@ -56,12 +64,18 @@ async def lifespan(_app: FastAPI):
     if os.path.exists(binary_path):
         logger.info(f"启动检测通过：CFST 二进制已存在：{binary_path}")
     else:
-        logger.warning("启动检测 CFST 二进制:")
-        if installer.ensure():
+        logger.warning("启动检测未发现 CFST 二进制，将在后台线程自动尝试安装（不阻塞服务就绪）")
 
-            logger.info(f"启动阶段已完成 CFST 安装：{installer.get_binary_path()}")
-        else:
-            logger.error("启动阶段 CFST 自动安装失败，请按日志中的下载链接手动下载安装")
+        def _bg_install_cfst():
+            try:
+                if installer.ensure():
+                    logger.info(f"后台已完成 CFST 安装：{installer.get_binary_path()}")
+                else:
+                    logger.error("后台 CFST 自动安装失败，请按日志中的下载链接手动下载安装")
+            except Exception as exc:
+                logger.error(f"后台 CFST 安装异常：{exc}")
+
+        threading.Thread(target=_bg_install_cfst, daemon=True, name="cfst-auto-install").start()
 
     scheduler_service.start_scheduler()
 

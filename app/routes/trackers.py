@@ -123,9 +123,12 @@ async def update_cloudflare_domains(
     """
     更新 Cloudflare 域名名单
     """
+    old_domains = _get_cloudflare_domains()
     domains = _normalize_cloudflare_domains(req.domains)
+    removed_domains = set(old_domains) - set(domains)
     tracker_store.save_cloudflare_domains(domains)
-    tracker_service.sync_cloudflare_flags()
+    cloudflare_detector.clear_cache()
+    tracker_service.sync_cloudflare_flags(removed_domains=removed_domains)
     logger.info(f"Cloudflare 域名名单已更新，操作用户：{session['username']}，数量：{len(domains)}")
     return ApiResponse(
         data=TrackerCloudflareDomainsOut(

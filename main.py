@@ -28,6 +28,7 @@ logger = logging.getLogger(__name__)
 OFFLINE_RESET_LOG_PREFIX = "[offline-reset]"
 
 RELOAD_EXCLUDES = [
+    "config/*",
     "logs/*",
     "dist/*",
     "cache/*",

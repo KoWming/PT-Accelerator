@@ -155,7 +155,7 @@
                     type="password"
                     class="form-control settings-standalone-input"
                     v-model="miHostsForm.token"
-                    placeholder="请输入token"
+                    :placeholder="miHostsHasSavedToken ? '已保存，留空则保持不变' : '请输入token'"
                   >
                 </div>
                 <div class="settings-field-card">
@@ -164,8 +164,8 @@
                     type="text"
                     class="form-control settings-standalone-input"
                     v-model="miHostsForm.ignore"
-                    placeholder="如：10.10.10.1|wiki.movie-pilot.org"
-                    title="多个域名用分号分隔"
+                    placeholder="如：10.10.10.1;tracker.example.com"
+                    title="多个域名或 IP 可用分号、竖线、逗号或换行分隔"
                   >
                 </div>
               </div>
@@ -174,7 +174,7 @@
               <div class="settings-field-card settings-field-card-full mihosts-ignore-note">
                 <div class="settings-inline-note settings-inline-note-compact">
                   <i class="bx bx-info-circle"></i>
-                  <span class="mihosts-ignore-hint">忽略的IP或域名：不想同步到小米路由器的 tracker 域名，用分号（;）分隔，可留空。</span>
+                  <span class="mihosts-ignore-hint">忽略的IP或域名：不想被 CFST 同步覆盖的域名或 IP，支持分号（;）、竖线（|）、逗号或换行分隔，可留空。</span>
                 </div>
               </div>
             </section>
@@ -196,7 +196,7 @@
                 type="button"
                 class="settings-action-btn settings-action-neutral settings-refresh-like-test-btn justify-content-center"
                 @click="testMiHostsConnection"
-                :disabled="testingMiHostsConnection || !miHostsForm.token"
+                :disabled="testingMiHostsConnection || (!miHostsForm.token && !miHostsHasSavedToken)"
               >
                 <span v-if="testingMiHostsConnection" class="spinner-border spinner-border-sm me-2"></span>
                 <i v-else class="bx bx-plug me-2"></i>
@@ -243,15 +243,17 @@ export { dnsRecords, loadingDnsRecords, togglingRecordIds, deletingRecordIds };
 
 <script setup lang="ts">
 import '@/assets/styles/settings.css';
-import { onMounted, reactive, ref } from 'vue';
+import { onMounted, reactive, ref, watch } from 'vue';
+import { useRoute } from 'vue-router';
 import { useToast } from '@/composables/useToast';
 import IkuaiDnsSettingsSection from '@/components/settings/ikuai/IkuaiDnsSettingsSection.vue';
 import IkuaiDnsRecordList from '@/components/settings/ikuai/IkuaiDnsRecordList.vue';
 import SettingsPageShell from '@/components/settings/shared/SettingsPageShell.vue';
-import { ikuai, mihosts, settings } from '@/api';
+import { ikuai, mihosts } from '@/api';
 import { useSettingsIkuaiActions } from '@/composables/useSettingsIkuaiActions';
 import { getErrorMessage } from '@/utils/error';
 import type { IkuaiStatus } from '@/api/ikuai';
+import type { MiHostsConfig } from '@/api/mihosts';
 import type {
   IkuaiDnsFormState,
   PageFeedback,
@@ -259,8 +261,19 @@ import type {
   MiHostsFormState,
 } from '@/types/settings';
 
-// 选项卡状态
-const activeRemoteTab = ref<'ikuai' | 'mihosts'>('ikuai');
+// 选项卡状态（支持通过 ?tab=mihosts 直达小米路由器选项卡）
+const route = useRoute();
+const activeRemoteTab = ref<'ikuai' | 'mihosts'>(
+  route.query.tab === 'mihosts' ? 'mihosts' : 'ikuai'
+);
+watch(
+  () => route.query.tab,
+  (tab) => {
+    if (tab === 'mihosts' || tab === 'ikuai') {
+      activeRemoteTab.value = tab;
+    }
+  }
+);
 
 // 爱快 DNS 表单
 const ikuaiDnsForm = reactive<IkuaiDnsFormState>({
@@ -290,6 +303,7 @@ const testingMiHostsConnection = ref(false);
 const syncingMiHosts = ref(false);
 const loadingMiHostsRemote = ref(false);
 const miHostsRemoteCount = ref(0);
+const miHostsHasSavedToken = ref(false);
 
 const hasLoadedIkuaiPage = ref(false);
 const pageRefreshing = ref(false);
@@ -434,25 +448,42 @@ const loadMiHostsStatus = async () => {
   try {
     const res = await mihosts.getStatus();
     const data = res.data;
-    miHostsForm.enable = data.enabled;
+    miHostsForm.enable = Boolean(data.enabled);
     miHostsForm.app_id = data.app_id || '2882303761517675329';
-    miHostsForm.device_id = data.device_id;
+    miHostsForm.device_id = data.device_id || '';
     miHostsForm.client_id = data.client_id || '2882303761517675329';
     miHostsForm.scope = data.scope || '1+1000+3';
-    miHostsForm.token = data.token === '********' ? '' : data.token;
-    miHostsForm.ignore = data.ignore;
+    miHostsHasSavedToken.value = Boolean(data.token);
+    miHostsForm.token = data.token === '********' ? '' : (data.token || '');
+    miHostsForm.ignore = data.ignore || '';
   } catch {
     toast.error('加载小米路由器配置失败');
   }
 };
 
+const buildMiHostsPayload = (): Partial<MiHostsConfig> => {
+  const payload: Partial<MiHostsConfig> = {
+    enabled: miHostsForm.enable,
+    app_id: miHostsForm.app_id,
+    device_id: miHostsForm.device_id,
+    client_id: miHostsForm.client_id,
+    scope: miHostsForm.scope,
+    ignore: miHostsForm.ignore,
+  };
+  if (miHostsForm.token.trim()) {
+    payload.token = miHostsForm.token.trim();
+  }
+  return payload;
+};
+
 const saveMiHostsSettings = async () => {
   savingMiHosts.value = true;
   try {
-    await settings.updateConfig({ mihosts: { ...miHostsForm } });
+    await mihosts.save(buildMiHostsPayload());
+    await loadMiHostsStatus();
     toast.success('保存成功');
   } catch (e) {
-    toast.error('保存失败：' + (e as Error).message);
+    toast.error('保存失败：' + getErrorMessage(e, '请稍后重试'));
   } finally {
     savingMiHosts.value = false;
   }
@@ -461,14 +492,14 @@ const saveMiHostsSettings = async () => {
 const testMiHostsConnection = async () => {
   testingMiHostsConnection.value = true;
   try {
-    const res = await mihosts.test(miHostsForm);
+    const res = await mihosts.test(buildMiHostsPayload());
     if (res.data.success) {
       toast.success(res.data.message);
     } else {
       toast.error(res.data.message);
     }
   } catch (e) {
-    toast.error('测试连接失败：' + (e as Error).message);
+    toast.error('测试连接失败：' + getErrorMessage(e, '请稍后重试'));
   } finally {
     testingMiHostsConnection.value = false;
   }

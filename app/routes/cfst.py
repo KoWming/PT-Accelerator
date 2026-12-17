@@ -52,7 +52,15 @@ async def run_cfst(
 
     trackers = [tracker.get("url", "") for tracker in cloudflare_trackers if tracker.get("url")]
     pipeline = CfstPipeline()
-    task_id = pipeline.run_in_background(trackers=trackers)
+    try:
+        task_id = pipeline.run_in_background(trackers=trackers)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except RuntimeError as exc:
+        msg = str(exc)
+        if "正在运行中" in msg:
+            raise HTTPException(status_code=409, detail=msg)
+        raise HTTPException(status_code=503, detail=msg)
 
     logger.info(
         f"CFST 已由 {session['username']} 手动提交后台执行，task_id={task_id}，"
@@ -136,6 +144,10 @@ async def update_cfst_config(
     """更新 CFST 参数配置。"""
     if req.min_delay > req.max_delay:
         raise HTTPException(status_code=400, detail="平均延迟下限不能大于平均延迟上限")
+    try:
+        cfst_service.validate_additional_args(req.additional_args)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
 
     config.set("cfst.threads", req.threads)
     config.set("cfst.ping_times", req.ping_times)

@@ -19,7 +19,7 @@ from datetime import datetime
 
 from app.config import config
 from app.pipelines.hosts_pipeline import HostsPipeline
-from app.services.cfst_service import cfst_service
+from app.services.cfst_service import CfstService, cfst_service
 
 from app.services.hosts_service import HostsService
 from app.services.notify_service import build_structured_notification, notify_service
@@ -78,12 +78,8 @@ class CfstPipeline:
 
             runtime_config = self._cfst.get_runtime_config()
             cfst_timeout = max(int(runtime_config.get("timeout_seconds", 300) or 300), 30)
-            retry_count = max(int(runtime_config.get("empty_result_retries", 3) or 0), 0)
-            retry_enabled = (
-                not bool(runtime_config.get("debug", False))
-                and float(runtime_config.get("min_speed", 0) or 0) > 0
-            )
-            max_wait = cfst_timeout * (1 + retry_count if retry_enabled else 1) + 30
+            retry_count = CfstService._empty_result_retry_count(runtime_config)
+            max_wait = cfst_timeout * (1 + retry_count) + 30
             waited = 0
 
             while waited < max_wait:
@@ -95,11 +91,18 @@ class CfstPipeline:
 
             if waited >= max_wait:
                 logger.warning("CFST 测速超时")
+                result["success"] = False
                 result["errors"].append("CFST 测速等待超时")
 
             results = self._cfst.get_results()
             result["results"] = results
             logger.info(f"CFST 测速完成：{len(results)} 条结果")
+
+            if results and isinstance(results[0], dict) and results[0].get("error"):
+                result["success"] = False
+                err_msg = str(results[0].get("error"))
+                if err_msg not in result["errors"]:
+                    result["errors"].append(err_msg)
 
             best_result = self._cfst.get_best_result()
             result["best_result"] = best_result
@@ -288,10 +291,15 @@ class CfstPipeline:
         import threading
 
         def _target():
+            from app.pipelines.hosts_pipeline import HOSTS_PIPELINE_EXEC_LOCK
+
             loop = asyncio.new_event_loop()
             asyncio.set_event_loop(loop)
             try:
-                loop.run_until_complete(pipeline.run(sources=sources, cf_ip_map=cf_ip_map, notify_context=notify_context))
+                with HOSTS_PIPELINE_EXEC_LOCK:
+                    loop.run_until_complete(
+                        pipeline.run(sources=sources, cf_ip_map=cf_ip_map, notify_context=notify_context)
+                    )
             except Exception as e:
                 logger.error(f"后台 Hosts 管线执行失败：{e}")
             finally:

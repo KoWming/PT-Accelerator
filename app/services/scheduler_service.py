@@ -33,8 +33,12 @@ def _get_pipeline_func(job_id: str):
     if job_id not in _pipeline_funcs:
         if job_id == "cfst":
             from app.pipelines.cfst_pipeline import CfstPipeline
+            from app.services.cfst_service import cfst_service
 
             def _run_cfst():
+                if cfst_service.running:
+                    logger.warning(f"CFST 调度任务跳过：已有测速任务正在运行（task_id={cfst_service.task_id}）")
+                    return None
                 trackers = [
                     t.get("url", "")
                     for t in tracker_service.list_enabled_cloudflare()
@@ -47,12 +51,12 @@ def _get_pipeline_func(job_id: str):
                 pipeline = CfstPipeline()
                 return pipeline.run(trackers=trackers)
 
-
             _pipeline_funcs[job_id] = _run_cfst
         elif job_id == "hosts":
-            from app.pipelines.hosts_pipeline import HostsPipeline
+            from app.pipelines.hosts_pipeline import HOSTS_PIPELINE_EXEC_LOCK, HostsPipeline
             from app.services.hosts_service import HostsService
             from app.services.cfst_service import cfst_service
+
             def _run_hosts():
                 import asyncio
                 svc = HostsService()
@@ -65,7 +69,9 @@ def _get_pipeline_func(job_id: str):
                     logger.warning("Hosts 调度任务跳过：无可用的 CFST IP 数据")
                     return
                 pipeline = HostsPipeline()
-                asyncio.run(pipeline.run(sources=sources, cf_ip_map=cf_ip_map))
+                with HOSTS_PIPELINE_EXEC_LOCK:
+                    asyncio.run(pipeline.run(sources=sources, cf_ip_map=cf_ip_map))
+
             _pipeline_funcs[job_id] = _run_hosts
         elif job_id == "backup":
             from app.pipelines.backup_pipeline import BackupPipeline
@@ -372,7 +378,9 @@ def trigger_job(job_id: str) -> bool:
         # 使用 modify() 立即触发一次
         job = scheduler.get_job(job_id)
         if job:
-            job.modify(next_run_time=datetime.now())
+            tz = getattr(scheduler, "timezone", None)
+            now = datetime.now(tz) if tz is not None else datetime.now()
+            job.modify(next_run_time=now)
         else:
             # 任务不在调度器中，直接调用函数
             logger.info(f"手动触发任务（未在调度器中）: {job_id}")

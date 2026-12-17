@@ -1,6 +1,7 @@
 """
 下载器连接池（qBittorrent / Transmission）
 """
+import os
 import re
 from typing import Optional
 import qbittorrentapi
@@ -93,16 +94,28 @@ class TorrentClientBase:
 class QbittorrentClient(TorrentClientBase):
     """qBittorrent 客户端"""
 
-    def __init__(self, host: str, port: int, username: str, password: str, apikey: str = ""):
+    def __init__(
+        self,
+        host: str,
+        port: int,
+        username: str,
+        password: str,
+        apikey: str = "",
+        verify_tls: Optional[bool] = None,
+    ):
         super().__init__(host, port, username, password, apikey)
         self._client: Optional[qbittorrentapi.Client] = None
+        if verify_tls is None:
+            self._verify_tls = os.environ.get("TORRENT_VERIFY_TLS", "false").lower() in ("1", "true", "yes")
+        else:
+            self._verify_tls = bool(verify_tls)
 
     def _build_client(self) -> qbittorrentapi.Client:
         kwargs = {
             "host": self._base_url,
             "username": self._username,
             "password": self._password,
-            "VERIFY_WEBUI_CERTIFICATE": False,
+            "VERIFY_WEBUI_CERTIFICATE": self._verify_tls,
             "REQUESTS_ARGS": {"timeout": (10, 30)},
         }
         if self._apikey:

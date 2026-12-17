@@ -529,12 +529,7 @@ const handleAddSource = async () => {
         throw new Error('未找到要编辑的 Hosts 源');
       }
 
-      if (editingSource.url !== newSource.url) {
-        await store.deleteSource(editingSource.id);
-        await store.addSource({ ...newSource });
-      } else {
-        await store.updateSource(editingSource.id, { ...newSource });
-      }
+      await store.updateSource(editingSource.id, { ...newSource });
     } else {
       await store.addSource({ ...newSource });
     }

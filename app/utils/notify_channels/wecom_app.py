@@ -6,6 +6,7 @@ import json
 import httpx
 
 from app.utils.logger import get_logger
+from app.utils.notify_channels import redact_error
 
 logger = get_logger(__name__)
 
@@ -70,7 +71,7 @@ class WecomAppChannel:
                     return True
                 logger.error(f"企业微信应用通知发送失败，状态码：{response.status_code}，响应：{response.text}")
         except Exception as e:
-            logger.error(f"企业微信应用通知发送异常：{e}")
+            logger.error(f"企业微信应用通知发送异常：{redact_error(e, corpsecret, access_token if 'access_token' in locals() else '')}")
 
         return False
 
@@ -85,5 +86,5 @@ class WecomAppChannel:
                     return token
                 logger.error(f"企业微信应用获取 access_token 失败，状态码：{response.status_code}，响应：{response.text}")
         except Exception as e:
-            logger.error(f"企业微信应用获取 access_token 异常：{e}")
+            logger.error(f"企业微信应用获取 access_token 异常：{redact_error(e, corpsecret)}")
         return ""

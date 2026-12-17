@@ -2,6 +2,7 @@
 Hosts 管线：拉取 → 聚合候选 → 延迟优选 → 历史兜底 → 写入 → iKuai 同步 → 通知
 """
 import re
+import threading
 from datetime import datetime
 from urllib.parse import urlparse
 
@@ -9,11 +10,13 @@ from app.config import config
 from app.services.hosts_service import HostsService
 from app.services.ikuai_service import IkuaiService
 from app.services.ikuai_v4_service import create_ikuai_service
+from app.services.mihosts_service import MiHostsService
 from app.utils.secret_crypto import decrypt_secret
 from app.services.notify_service import build_structured_notification, notify_service
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
+HOSTS_PIPELINE_EXEC_LOCK = threading.Lock()
 
 
 class HostsPipeline:
@@ -68,6 +71,22 @@ class HostsPipeline:
             return None
         return service
 
+    @staticmethod
+    def _create_mihosts_service() -> MiHostsService | None:
+        """按当前配置创建小米路由器同步服务实例"""
+        if not config.get("mihosts.enabled", False):
+            return None
+
+        service = MiHostsService(
+            app_id=config.get("mihosts.app_id", ""),
+            device_id=config.get("mihosts.device_id", ""),
+            client_id=config.get("mihosts.client_id", ""),
+            scope=config.get("mihosts.scope", ""),
+            token=decrypt_secret(config.get("mihosts.token", "")),
+            ignore=config.get("mihosts.ignore", ""),
+        )
+        return service if service.is_enabled else None
+
     async def run(
         self,
         sources: list[dict],
@@ -98,6 +117,8 @@ class HostsPipeline:
             "cf_count": 0,
             "ikuai_synced": False,
             "ikuai_sync_count": 0,
+            "mihosts_synced": False,
+            "mihosts_sync_count": 0,
             "errors": [],
             "warnings": [],
         }
@@ -210,6 +231,22 @@ class HostsPipeline:
                         service.close()
             elif config.get("ikuai.enabled", False):
                 logger.info("当前无 CFST Tracker 记录，跳过 iKuai DNS 同步")
+
+            # Step 6b: 小米路由器同步（仅同步 CFST 生成的 tracker 记录）
+            if cf_hosts:
+                mi_service = self._create_mihosts_service()
+                if mi_service:
+                    mi_ok, mi_msg = mi_service.sync_hosts(cf_hosts)
+                    result["mihosts_synced"] = bool(mi_ok)
+                    result["mihosts_sync_count"] = len(cf_hosts) if mi_ok else 0
+                    if mi_ok:
+                        logger.info(f"小米路由器 hosts 同步完成：{len(cf_hosts)} 条记录")
+                    else:
+                        error_msg = f"小米路由器 hosts 同步失败：{mi_msg}" if mi_msg else "小米路由器 hosts 同步失败"
+                        result["errors"].append(error_msg)
+                        result["success"] = False
+            elif config.get("mihosts.enabled", False):
+                logger.info("当前无 CFST Tracker 记录，跳过小米路由器 hosts 同步")
 
             # Step 7: 发送通知
             self._send_notification(result=result, notify_context=notify_context)

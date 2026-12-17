@@ -352,14 +352,14 @@
                     <label class="form-label client-form-label">密码</label>
                     <div class="input-group client-input-group">
                       <span class="input-group-text"><i class="bx bx-key"></i></span>
-                      <input type="password" class="form-control" v-model="form.password" placeholder="可选">
+                      <input type="password" class="form-control" v-model="form.password" :placeholder="isEdit && hasSavedPassword ? '已保存，留空则保持不变' : '可选'">
                     </div>
                   </div>
                   <div class="col-12" v-if="form.type === 'qbittorrent'">
                     <label class="form-label client-form-label">API Key</label>
                     <div class="input-group client-input-group">
                       <span class="input-group-text"><i class="bx bx-shield-quarter"></i></span>
-                      <input type="password" class="form-control" v-model="form.apikey" placeholder="qBittorrent 5.2+ 可选，优先于用户名密码">
+                      <input type="password" class="form-control" v-model="form.apikey" :placeholder="isEdit && hasSavedApiKey ? '已保存，留空则保持不变' : 'qBittorrent 5.2+ 可选，优先于用户名密码'">
                     </div>
                   </div>
                 </div>
@@ -407,8 +407,8 @@ const { confirm } = useConfirm();
 const showModal = ref(false);
 const isEdit = ref(false);
 const importing = ref(false);
-const originalPassword = ref('');
-const originalApiKey = ref('');
+const hasSavedPassword = ref(false);
+const hasSavedApiKey = ref(false);
 const testing = ref<string | null>(null);
 const testingConfig = ref(false);
 const saving = ref(false);
@@ -605,6 +605,8 @@ const getTypeBadgeClass = (type: string) => {
 const openAddModal = () => {
   isEdit.value = false;
   portTouched.value = false;
+  hasSavedPassword.value = false;
+  hasSavedApiKey.value = false;
   Object.assign(form, {
     id: '',
     name: '',
@@ -625,13 +627,11 @@ const openEditModal = (client: TorrentClient) => {
   isEdit.value = true;
   portTouched.value = false;
   Object.assign(form, client);
-  // 密码掩码显示，真实密码保留用于后续操作
-  const hasPassword = Boolean((client as any).password);
-  const hasApiKey = Boolean((client as any).apikey);
-  originalPassword.value = (client as any).password || '';
-  originalApiKey.value = (client as any).apikey || '';
-  form.password = hasPassword ? '*'.repeat(originalPassword.value.length) : '';
-  form.apikey = hasApiKey ? '*'.repeat(originalApiKey.value.length) : '';
+  // 后端返回的是脱敏占位（********），编辑框置空并通过 placeholder 提示留空不修改
+  hasSavedPassword.value = Boolean((client as any).password);
+  hasSavedApiKey.value = Boolean((client as any).apikey);
+  form.password = '';
+  form.apikey = '';
   normalizeHostInput(form.host || '');
   syncHostInputValue();
   showModal.value = true;
@@ -670,15 +670,11 @@ const handleSaveClient = async () => {
       enable: form.enable,
       version: form.version,
     };
-    // 保存前先测试连接并带上版本号，一次保存完成
-    // 测试时使用真实密码（如果用户未修改密码，则用原始密码）
-    const testPayload: Downloader = { ...payload };
-    if (originalPassword.value && testPayload.password === '*'.repeat(originalPassword.value.length)) {
-      testPayload.password = originalPassword.value;
-    }
-    if (originalApiKey.value && testPayload.apikey === '*'.repeat(originalApiKey.value.length)) {
-      testPayload.apikey = originalApiKey.value;
-    }
+    // 保存前先测试连接并带上版本号，一次保存完成；编辑态下由后端按 client_id 复用已保存加密凭据
+    const testPayload: Downloader = {
+      ...payload,
+      id: isEdit.value ? form.id : '',
+    };
     try {
       const testRes = await store.testConnectionConfig(testPayload);
       if (testRes.success && testRes.version) {
@@ -688,11 +684,11 @@ const handleSaveClient = async () => {
       console.warn('保存前测试连接获取版本失败', e);
     }
 
-    // 保存时只发送实际新密码，避免用 ******** 覆盖已有密码
-    if ((originalPassword.value && payload.password === '*'.repeat(originalPassword.value.length)) || payload.password === '') {
+    // 编辑模式下未填写新密码/API Key 时不传递该字段，由后端保留原密文
+    if (isEdit.value && (!payload.password || payload.password === '********')) {
       delete payload.password;
     }
-    if ((originalApiKey.value && payload.apikey === '*'.repeat(originalApiKey.value.length)) || payload.apikey === '') {
+    if (isEdit.value && (!payload.apikey || payload.apikey === '********')) {
       delete payload.apikey;
     }
 
@@ -703,11 +699,11 @@ const handleSaveClient = async () => {
     }
 
     showModal.value = false;
-    originalPassword.value = '';
-    originalApiKey.value = '';
+    hasSavedPassword.value = false;
+    hasSavedApiKey.value = false;
     toast.success('保存成功');
   } catch (e) {
-    toast.error('保存失败');
+    toast.error(getErrorMessage(e, '保存失败'));
   } finally {
     saving.value = false;
   }
@@ -749,14 +745,10 @@ const testConnection = async (id: string) => {
 const testConfig = async () => {
   testingConfig.value = true;
   try {
-    // 测试时使用真实密码（如果用户未修改密码，则用原始密码）
-    const testPayload = { ...form };
-    if (originalPassword.value && testPayload.password === '*'.repeat(originalPassword.value.length)) {
-      testPayload.password = originalPassword.value;
-    }
-    if (originalApiKey.value && testPayload.apikey === '*'.repeat(originalApiKey.value.length)) {
-      testPayload.apikey = originalApiKey.value;
-    }
+    const testPayload: Downloader = {
+      ...form,
+      id: isEdit.value ? form.id : '',
+    };
     const res = await store.testConnectionConfig(testPayload);
     if (res.success) {
       toast.success(res.message);
@@ -764,7 +756,7 @@ const testConfig = async () => {
       toast.error(res.message);
     }
   } catch (e) {
-    toast.error('测试失败');
+    toast.error(getErrorMessage(e, '测试失败'));
   } finally {
     testingConfig.value = false;
   }

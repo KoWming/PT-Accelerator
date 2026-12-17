@@ -69,28 +69,42 @@ class IkuaiService:
         base_url = f"{scheme}://{hostname}:{normalized_port}"
         return hostname, normalized_port, use_https, base_url
 
-    def __init__(self, host: str = "", port: int | None = None, username: str = "admin", password: str = ""):
+    def __init__(
+        self,
+        host: str = "",
+        port: int | None = None,
+        username: str = "admin",
+        password: str = "",
+        verify_tls: bool = True,
+    ):
         normalized_host, normalized_port, normalized_use_https, base_url = self._normalize_endpoint(host, port)
         self._host = normalized_host
         self._port = normalized_port
         self._username = username
         self._password = password
         self._use_https = normalized_use_https
+        self._verify_tls = bool(verify_tls)
         self._base_url = base_url
         self._session: httpx.Client | None = None
         self._logged_in = False
         self._last_sync_success = False
 
-    def init_config(self, host: str, port: int | None, username: str, password: str):
+    def init_config(self, host: str, port: int | None, username: str, password: str, verify_tls: bool = True):
         """初始化配置"""
         normalized_host, normalized_port, normalized_use_https, base_url = self._normalize_endpoint(host, port)
         self._host = normalized_host
         self._port = normalized_port
         self._use_https = normalized_use_https
+        self._verify_tls = bool(verify_tls)
         self._base_url = base_url
         self._username = username
         self._password = password
-        self._session = httpx.Client(timeout=10, verify=normalized_use_https)
+        if self._session is not None:
+            try:
+                self._session.close()
+            except Exception:
+                pass
+        self._session = httpx.Client(timeout=10, verify=self._verify_tls)
         self._logged_in = False
 
     @property
@@ -121,7 +135,7 @@ class IkuaiService:
             return True
 
         if not self._session:
-            self._session = httpx.Client(timeout=10)
+            self._session = httpx.Client(timeout=10, verify=self._verify_tls)
 
         # 类型断言：确保 session 不为 None
         session = self._session

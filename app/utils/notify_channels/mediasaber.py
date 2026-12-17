@@ -4,6 +4,7 @@ Media Saber 通知渠道
 import httpx
 
 from app.utils.logger import get_logger
+from app.utils.notify_channels import redact_error
 
 logger = get_logger(__name__)
 
@@ -38,5 +39,5 @@ class MediaSaberChannel:
                     return True
                 logger.error(f"Media Saber 通知发送失败，状态码：{response.status_code}，响应：{response.text}")
         except Exception as e:
-            logger.error(f"Media Saber 通知发送异常：{e}")
+            logger.error(f"Media Saber 通知发送异常：{redact_error(e, self._api_key)}")
         return False

@@ -11,7 +11,7 @@
             <button type="button" class="btn-close notification-modal-close" @click="$emit('close')"></button>
           </div>
           <div class="modal-body notification-modal-body">
-            <form @submit.prevent="save" class="notification-modal-form">
+            <form ref="formRef" @submit.prevent="save" class="notification-modal-form">
               <section class="notification-form-panel notification-form-panel-main">
                 <div class="notification-form-panel-head notification-form-panel-head-inline">
                   <h6>基础配置</h6>
@@ -206,6 +206,13 @@
                       <span class="input-group-text"><i class="bx bx-plug"></i></span>
                       <input type="text" class="form-control" v-model="form.TG_PROXY_PORT" placeholder="代理端口">
                     </div>
+                  </div>
+                </div>
+                <div class="mb-3">
+                  <label class="form-label">HTTP代理认证 (可选)</label>
+                  <div class="input-group">
+                    <span class="input-group-text"><i class="bx bx-lock-alt"></i></span>
+                    <input type="password" class="form-control" v-model="form.TG_PROXY_AUTH" placeholder="user:pass（留空表示无需认证）">
                   </div>
                 </div>
                 <div class="form-text field-tip">说明：默认使用官方地址 https://api.telegram.org，如需自建代理或使用代理服务器可填写相应配置。</div>
@@ -571,6 +578,7 @@ const props = defineProps<{
 
 const emit = defineEmits(['close', 'save']);
 const toast = useToast();
+const formRef = ref<HTMLFormElement | null>(null);
 const typeDropdownOpen = ref(false);
 const typeWrapperRef = ref<HTMLElement | null>(null);
 const barkLevelWrapperRef = ref<HTMLElement | null>(null);
@@ -743,13 +751,14 @@ onUnmounted(() => {
 });
 
 const save = () => {
-  // Basic validation
+  // Basic validation + HTML5 required 字段校验
   if (!form.name) {
     toast.error('请输入渠道名称');
     return;
   }
-  
-
+  if (formRef.value && !formRef.value.reportValidity()) {
+    return;
+  }
 
   emit('save', { ...form });
 };

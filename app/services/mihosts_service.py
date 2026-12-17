@@ -150,6 +150,44 @@ class MiHostsService:
 
         return True, "连接成功"
 
+    @staticmethod
+    def _parse_ignore_rules(ignore: str) -> set[str]:
+        """解析忽略规则，支持换行、分号、逗号、竖线分隔。"""
+        if not ignore:
+            return set()
+        tokens = re.split(r"[\r\n;,；，|]+", ignore)
+        return {token.strip().lower() for token in tokens if token and token.strip()}
+
+    def _fetch_remote_hosts(self) -> tuple[list[dict] | None, str]:
+        """内部获取远程 hosts，失败时返回 (None, '') 以区分空列表与网络异常。"""
+        result = self._make_request("GET", "/custom_host_get")
+        if result is None:
+            return None, ""
+        if result.get("code") == 401 or result.get("error"):
+            logger.error("获取小米路由器远程 hosts 失败：Token 无效或已过期")
+            return None, ""
+
+        # 响应格式：{"code": 0, "data": {"hosts": "1.2.3.4 domain.com\n..."}}
+        data = result.get("data", {})
+        raw_text = (data.get("hosts", "") or "") if isinstance(data, dict) else ""
+
+        hosts: list[dict] = []
+        for line in raw_text.splitlines():
+            line = line.strip()
+            if not line or line.startswith("#"):
+                continue
+
+            # 格式：IP 域名 [备注...]
+            parts = line.split()
+            if len(parts) >= 2:
+                ip = parts[0]
+                domain = parts[1]
+                if self._is_valid_ip(ip):
+                    hosts.append({"domain": domain, "ip": ip, "raw": line})
+
+        logger.info(f"获取到小米路由器远程 hosts {len(hosts)} 条")
+        return hosts, raw_text
+
     def get_remote_hosts(self) -> tuple[list[dict], str]:
         """
         获取小米路由器当前的 hosts 内容
@@ -159,31 +197,9 @@ class MiHostsService:
             - hosts: 解析后的 hosts 列表 [{"domain": "xxx", "ip": "xxx"}, ...]
             - raw_text: 原始 hosts 文本内容
         """
-        result = self._make_request("GET", "/custom_host_get")
-        if result is None:
+        hosts, raw_text = self._fetch_remote_hosts()
+        if hosts is None:
             return [], ""
-
-        # 响应格式：{"code": 0, "data": {"hosts": "1.2.3.4 domain.com\n..."}}
-        data = result.get("data", {})
-        raw_text = data.get("hosts", "") or ""
-
-        hosts: list[dict] = []
-        for line in raw_text.splitlines():
-            line = line.strip()
-            if not line or line.startswith("#"):
-                continue
-
-            # 格式：IP 域名 [备注...]
-            # 例如：104.21.0.1 tracker.example.com CF
-            parts = line.split()
-            if len(parts) >= 2:
-                ip = parts[0]
-                domain = parts[1]
-                # 简单 IP 格式校验
-                if self._is_valid_ip(ip):
-                    hosts.append({"domain": domain, "ip": ip, "raw": line})
-
-        logger.info(f"获取到小米路由器远程 hosts {len(hosts)} 条")
         return hosts, raw_text
 
     def sync_hosts(self, cf_hosts: list[dict]) -> tuple[bool, str]:
@@ -191,10 +207,11 @@ class MiHostsService:
         将 CFST 优选结果同步到小米路由器 hosts
 
         合并策略：
-          1. 获取远程 hosts 列表
-          2. 按域名匹配，用 CFST 结果覆盖目标域名的 IP
-          3. 若 tracker 域名在远程 hosts 中存在但 CFST 结果中无，则保留原有记录
-          4. 将合并结果写回远程
+          1. 获取远程 hosts 列表（获取失败时中止，避免覆盖清空远程记录）
+          2. 跳过命中 ignore 规则（域名或 IP）的 CFST 记录，保留远程原有记录
+          3. 按域名匹配，用 CFST 结果覆盖目标域名的 IP
+          4. 保留远程 hosts 中不在本轮覆盖范围的自定义记录
+          5. 将合并结果写回远程
 
         Args:
             cf_hosts: CFST 优选结果 [{"domain": "xxx", "ip": "xxx"}, ...]
@@ -210,49 +227,51 @@ class MiHostsService:
 
         # ── 步骤 1：获取远程 hosts ──────────────────────────────────
         logger.info("正在获取小米路由器远程 hosts…")
-        remote_hosts, _raw_text = self.get_remote_hosts()
+        remote_hosts, _raw_text = self._fetch_remote_hosts()
         if remote_hosts is None:
-            return False, "无法获取远程 hosts，请检查网络连接"
-
-        # 构建远程域名 → 原始行索引的映射（用于定位和替换）
-        remote_domain_map: dict[str, dict] = {}
-        for entry in remote_hosts:
-            domain = entry.get("domain", "")
-            if domain:
-                remote_domain_map[domain] = entry
+            return False, "无法获取远程 hosts，请检查网络连接或 Token"
 
         # ── 步骤 2：构建合并后的 hosts 文本 ──────────────────────────
-        # 用 CFST 结果覆盖远程记录
-        cf_domain_map = {h.get("domain", ""): h.get("ip", "") for h in cf_hosts if h.get("domain")}
-
+        ignored_rules = self._parse_ignore_rules(self._ignore)
         merged_lines: list[str] = []
         seen_domains: set[str] = set()
+        synced_cf_count = 0
 
-        # 先处理 CFST 结果（优先写入）
+        # 先处理 CFST 结果（忽略命中 ignore 规则的域名或 IP）
         for host in cf_hosts:
-            domain = host.get("domain", "").strip()
-            ip = host.get("ip", "").strip()
+            domain = str(host.get("domain", "") or "").strip()
+            ip = str(host.get("ip", "") or "").strip()
             if not domain or not ip:
                 continue
+            domain_key = domain.lower()
+            if domain_key in ignored_rules or ip.lower() in ignored_rules:
+                logger.info(f"小米路由器同步：跳过忽略规则命中的记录 {domain} -> {ip}")
+                continue
+            if domain_key in seen_domains:
+                continue
 
             merged_lines.append(f"{ip} {domain}")
-            seen_domains.add(domain)
+            seen_domains.add(domain_key)
+            synced_cf_count += 1
             logger.info(f"CFST 同步：{domain} -> {ip}")
 
-        # 再处理远程 hosts 中不在 CFST 结果里的条目（保留原有自定义记录）
-        ignored_domains = set(self._ignore.splitlines()) if self._ignore else set()
+        # 再保留远程 hosts 中未被本轮 CFST 覆盖的条目（含被忽略域名原有记录）
         for entry in remote_hosts:
-            domain = entry.get("domain", "")
-            ip = entry.get("ip", "")
-            if not domain or domain in seen_domains:
+            domain = str(entry.get("domain", "") or "").strip()
+            ip = str(entry.get("ip", "") or "").strip()
+            if not domain or not ip:
                 continue
-            if domain in ignored_domains:
+            domain_key = domain.lower()
+            if domain_key in seen_domains:
                 continue
 
             merged_lines.append(f"{ip} {domain}")
+            seen_domains.add(domain_key)
 
         merged_text = "\n".join(merged_lines)
-        logger.info(f"合并后 hosts 共 {len(merged_lines)} 条，将同步到小米路由器")
+        logger.info(
+            f"合并后 hosts 共 {len(merged_lines)} 条（CFST 同步 {synced_cf_count} 条），将写入小米路由器"
+        )
 
         # ── 步骤 3：写入远程 hosts ──────────────────────────────────
         write_result = self._make_request(

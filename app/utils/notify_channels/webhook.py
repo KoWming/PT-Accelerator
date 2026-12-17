@@ -6,6 +6,7 @@ import json
 import httpx
 
 from app.utils.logger import get_logger
+from app.utils.notify_channels import redact_error
 
 logger = get_logger(__name__)
 
@@ -56,7 +57,7 @@ class WebhookChannel:
                     return True
                 logger.error(f"Webhook 通知发送失败，状态码：{response.status_code}，响应：{response.text}")
         except Exception as e:
-            logger.error(f"Webhook 通知发送异常：{e}")
+            logger.error(f"Webhook 通知发送异常：{redact_error(e, self._headers)}")
         return False
 
     def _parse_headers(self) -> dict[str, str]:

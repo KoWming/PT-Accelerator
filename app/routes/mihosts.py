@@ -8,6 +8,7 @@ from app.config import config
 from app.services.mihosts_service import MiHostsService
 from app.services.cfst_service import cfst_service
 from app.utils.logger import get_logger
+from app.utils.secret_crypto import decrypt_secret, encrypt_secret
 
 logger = get_logger(__name__)
 router = APIRouter(tags=["小米路由器"])
@@ -24,10 +25,19 @@ def _get_service() -> MiHostsService | None:
         device_id=config.get("mihosts.device_id", ""),
         client_id=config.get("mihosts.client_id", ""),
         scope=config.get("mihosts.scope", ""),
-        token=config.get("mihosts.token", ""),
+        token=decrypt_secret(config.get("mihosts.token", "")),
         ignore=config.get("mihosts.ignore", ""),
     )
     return service if service.is_enabled else None
+
+
+def _resolve_enabled_flag(body: dict, default: bool) -> bool:
+    """兼容读取 enabled 与历史前端字段 enable。"""
+    if "enabled" in body and body["enabled"] is not None:
+        return bool(body["enabled"])
+    if "enable" in body and body["enable"] is not None:
+        return bool(body["enable"])
+    return bool(default)
 
 
 @router.get("/status")
@@ -47,6 +57,34 @@ def get_status(session: dict = Depends(verify_session)):
     }
 
 
+@router.post("/save")
+def save_config(
+    body: dict,
+    session: dict = Depends(verify_session),
+    _csrf: None = Depends(verify_csrf_token),
+):
+    """
+    保存小米路由器配置（对 Token 进行 AES-GCM 加密，留空或脱敏掩码时保留原值）。
+    """
+    body = body or {}
+    enabled = _resolve_enabled_flag(body, config.get("mihosts.enabled", False))
+    config.set("mihosts.enabled", enabled)
+
+    for field in ("app_id", "device_id", "client_id", "scope", "ignore"):
+        if field in body and body[field] is not None:
+            config.set(f"mihosts.{field}", str(body[field]).strip())
+
+    incoming_token = body.get("token")
+    if isinstance(incoming_token, str):
+        incoming_token = incoming_token.strip()
+        if incoming_token and incoming_token != "********":
+            config.set("mihosts.token", encrypt_secret(incoming_token))
+
+    config.save()
+    logger.info(f"小米路由器配置已保存，操作用户：{session['username']}，enabled={enabled}")
+    return {"success": True, "message": "小米路由器配置已保存"}
+
+
 @router.post("/test")
 def test_connection(body: dict | None = None, session: dict = Depends(verify_session), _csrf: None = Depends(verify_csrf_token)):
     """
@@ -58,12 +96,14 @@ def test_connection(body: dict | None = None, session: dict = Depends(verify_ses
     device_id = body.get("device_id") or config.get("mihosts.device_id", "")
     client_id = body.get("client_id") or config.get("mihosts.client_id", "")
     scope = body.get("scope") or config.get("mihosts.scope", "")
-    token = body.get("token") or config.get("mihosts.token", "")
-    ignore = body.get("ignore") or config.get("mihosts.ignore", "")
+    raw_token = str(body.get("token") or "").strip()
+    if not raw_token or raw_token == "********":
+        token = decrypt_secret(config.get("mihosts.token", ""))
+    else:
+        token = raw_token
+    ignore = body.get("ignore") if body.get("ignore") is not None else config.get("mihosts.ignore", "")
 
-    enabled = body.get("enabled")
-    if enabled is None:
-        enabled = config.get("mihosts.enabled", False)
+    enabled = _resolve_enabled_flag(body, config.get("mihosts.enabled", False))
 
     if not enabled:
         return {"success": False, "message": "小米路由器同步未启用"}

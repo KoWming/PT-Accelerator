@@ -69,6 +69,24 @@ for /f "tokens=2 delims=:" %%i in ('ipconfig ^| findstr /R /C:"IPv4.*:"') do (
 )
 :ip_found
 
+:: 检查前端构建产物
+if not exist "frontend\dist\index.html" if not exist "dist\index.html" (
+    where npm >nul 2>nul
+    if not errorlevel 1 (
+        if exist "frontend\package.json" (
+            echo [信息] 未检测到前端构建产物，正在自动构建 frontend\dist...
+            pushd frontend
+            call npm ci && call npm run build
+            popd
+            echo.
+        )
+    ) else (
+        echo [警告] 未检测到 frontend\dist 或 dist，且本机未安装 npm，启动后仅 API 可用。
+        echo        请先在 frontend 目录执行: npm ci ^&^& npm run build
+        echo.
+    )
+)
+
 :: 启动服务（统一走项目主入口）
 echo [步骤 4/4] 启动应用服务...
 echo --------------------------------------------------

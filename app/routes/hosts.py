@@ -15,6 +15,7 @@ from app.config import config
 
 from app.models import (
     ApiResponse,
+    HostsContentIn,
     HostsSourceIn,
     HostsSourceUpdateIn,
     HostsSourceCreateOut,
@@ -24,27 +25,13 @@ from app.models import (
     HostsIpListOut,
     HostsUpdateOut,
 )
-from app.services.hosts_service import HostsService
-from app.pipelines.hosts_pipeline import HostsPipeline
+from app.services.hosts_service import HostsService, validate_hosts_target_path
+from app.pipelines.hosts_pipeline import HOSTS_PIPELINE_EXEC_LOCK, HostsPipeline
 from app.utils.logger import get_logger
 
 
 router = APIRouter()
 logger = get_logger(__name__)
-
-# Hosts 路径白名单：仅允许写入标准系统 hosts 文件
-# 可通过环境变量 EXTRA_HOSTS_PATHS（换行符或分号分隔）追加额外路径
-import os as _os
-_ALLOWED_HOSTS_PATHS = {
-    Path("/etc/hosts").resolve(),
-    Path("C:\\Windows\\System32\\drivers\\etc\\hosts").resolve(),
-}
-_extra_hosts_paths = _os.environ.get("EXTRA_HOSTS_PATHS", "")
-if _extra_hosts_paths:
-    for _ep in _extra_hosts_paths.replace(";", "\n").splitlines():
-        _ep = _ep.strip()
-        if _ep:
-            _ALLOWED_HOSTS_PATHS.add(Path(_ep).resolve())
 
 # 全局服务实例（延迟初始化）
 _hosts_service: HostsService | None = None
@@ -79,7 +66,8 @@ def _start_hosts_pipeline_background(task_id: str, force: bool, clear_first: boo
                 f"Hosts 后台任务开始执行：task_id={task_id}，操作用户：{username}，"
                 f"force={force}，clear_first={clear_first}"
             )
-            asyncio.run(_run_hosts_pipeline(force=force, clear_first=clear_first))
+            with HOSTS_PIPELINE_EXEC_LOCK:
+                asyncio.run(_run_hosts_pipeline(force=force, clear_first=clear_first))
             logger.info(f"Hosts 后台任务执行完成：task_id={task_id}")
         except Exception as e:
             logger.error(f"Hosts 后台任务执行失败：task_id={task_id}，错误：{e}", exc_info=True)
@@ -242,13 +230,16 @@ async def get_content(session: dict = Depends(verify_session)):
 
 @router.put("/content")
 async def save_content(
-    content: str,
+    body: HostsContentIn,
     session: dict = Depends(verify_session),
     _csrf: None = Depends(verify_csrf_token),
 ):
-    """直接写入 Hosts 文件内容"""
+    """直接写入 Hosts 文件内容（JSON 请求体，避免 URL 长度限制与日志泄露）"""
     svc = get_hosts_service()
-    svc.write_hosts_content(content)
+    try:
+        svc.write_hosts_content(body.content)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     logger.info(f"Hosts 内容已保存，操作用户：{session['username']}")
     return ApiResponse(message="Hosts 文件已保存").model_dump()
 
@@ -285,6 +276,23 @@ async def _run_hosts_pipeline(force: bool, clear_first: bool):
         raise HTTPException(status_code=500, detail=f"刷新失败: {e}")
 
 
+def _validate_hosts_pipeline_prerequisites(force: bool) -> None:
+    """在提交后台任务前同步校验前置条件，使调用方能即时收到 400 反馈。"""
+    from app.services.cfst_service import cfst_service
+
+    svc = get_hosts_service()
+    sources = svc.list_sources()
+    if not sources:
+        raise HTTPException(status_code=400, detail="未配置任何 hosts 源")
+
+    cf_ip_map = cfst_service.get_cached_results()
+    if not cf_ip_map and not force:
+        raise HTTPException(
+            status_code=400,
+            detail="无可用的 CFST IP 数据，请先运行测速 (/api/cfst/run)",
+        )
+
+
 @router.post("/refresh")
 async def refresh_hosts(
     force: bool = False,
@@ -295,6 +303,8 @@ async def refresh_hosts(
     手动刷新 Hosts
     流程：1. 从 CFST 结果获取 IP 映射 → 2. 拉取所有源 → 3. 合并写入
     """
+    _validate_hosts_pipeline_prerequisites(force=force)
+
     running, running_task_id = _get_hosts_pipeline_state()
     if running:
         raise HTTPException(status_code=409, detail=f"Hosts 任务正在进行中（task_id={running_task_id}），请稍后再试")
@@ -315,6 +325,8 @@ async def rebuild_hosts(
     _csrf: None = Depends(verify_csrf_token),
 ):
     """先清空项目写入分区，再重新执行 Hosts 生成流程。"""
+    _validate_hosts_pipeline_prerequisites(force=force)
+
     running, running_task_id = _get_hosts_pipeline_state()
     if running:
         raise HTTPException(status_code=409, detail=f"Hosts 任务正在进行中（task_id={running_task_id}），请稍后再试")
@@ -351,18 +363,13 @@ async def update_hosts_config(
     """更新 Hosts 配置"""
     if target_path is not None:
         # 路径白名单校验：防止任意文件覆写
-        resolved = Path(target_path).resolve()
-        if resolved not in _ALLOWED_HOSTS_PATHS:
+        try:
+            resolved = validate_hosts_target_path(target_path)
+        except ValueError as e:
             logger.warning(
                 f"拒绝非法 hosts 路径：{target_path}，操作用户：{session['username']}"
             )
-            raise HTTPException(
-                status_code=400,
-                detail=(
-                    f"不允许的 hosts 文件路径：{target_path}。"
-                    "如需使用自定义路径，请通过环境变量 EXTRA_HOSTS_PATHS 配置。"
-                ),
-            )
+            raise HTTPException(status_code=400, detail=str(e))
         config.set("hosts.target_path", str(resolved))
     if backup_enabled is not None:
         config.set("hosts.backup_enabled", backup_enabled)

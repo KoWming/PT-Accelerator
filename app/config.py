@@ -13,7 +13,7 @@ import platform
 import yaml
 from pathlib import Path
 from typing import Any, Optional, Callable
-from threading import Lock
+from threading import RLock
 
 from app.utils.logger import get_logger
 from app.utils.file_lock import file_lock
@@ -29,7 +29,7 @@ SCHEMA_VERSION_PATH = os.path.join(CONFIG_DIR, ".schema_version")
 LOCK_FILE = CONFIG_PATH + ".lock"
 
 # 当前 schema 版本
-CURRENT_SCHEMA_VERSION = 2
+CURRENT_SCHEMA_VERSION = 3
 
 WINDOWS_HOSTS_PATH = "C:\\Windows\\System32\\drivers\\etc\\hosts"
 LINUX_HOSTS_PATH = "/etc/hosts"
@@ -391,12 +391,20 @@ def _migrate_v1_to_v2(data: dict) -> dict:
             logger.warning(f"[migration v1→v2] 加密失败，保留原值：{exc}")
             return value
 
-    # --- ikuai.password ---
+    # --- ikuai.password / token ---
     ikuai = data.get("ikuai")
     if isinstance(ikuai, dict):
-        pw = ikuai.get("password", "")
-        if isinstance(pw, str):
-            ikuai["password"] = _enc(pw)
+        for field in ("password", "token"):
+            val = ikuai.get(field, "")
+            if isinstance(val, str):
+                ikuai[field] = _enc(val)
+
+    # --- mihosts.token ---
+    mihosts = data.get("mihosts")
+    if isinstance(mihosts, dict):
+        tok = mihosts.get("token", "")
+        if isinstance(tok, str):
+            mihosts["token"] = _enc(tok)
 
     # --- backup.webdav_password ---
     backup = data.get("backup")
@@ -435,12 +443,40 @@ def _migrate_v1_to_v2(data: dict) -> dict:
     return data
 
 
+def _migrate_v2_to_v3(data: dict) -> dict:
+    """
+    schema v2 → v3：补充加密 ikuai.token 与 mihosts.token 明文凭据。
+    """
+    from app.utils.secret_crypto import encrypt_secret
+
+    def _enc(value: str) -> str:
+        if not value or value.startswith("enc:"):
+            return value
+        try:
+            return encrypt_secret(value)
+        except Exception as exc:
+            logger.warning(f"[migration v2→v3] 加密失败，保留原值：{exc}")
+            return value
+
+    ikuai = data.get("ikuai")
+    if isinstance(ikuai, dict) and isinstance(ikuai.get("token", ""), str):
+        ikuai["token"] = _enc(ikuai.get("token", ""))
+
+    mihosts = data.get("mihosts")
+    if isinstance(mihosts, dict) and isinstance(mihosts.get("token", ""), str):
+        mihosts["token"] = _enc(mihosts.get("token", ""))
+
+    logger.info("配置迁移 v2→v3 完成：ikuai/mihosts Token 已加密")
+    return data
+
+
 class ConfigMigration:
     """配置 schema 迁移器"""
 
     # 迁移函数字典：{from_version: function_to_upgrade_to_next}
     MIGRATIONS: dict[int, Callable[[dict], dict]] = {
         1: _migrate_v1_to_v2,  # v1 -> v2：明文敏感字段 AES-GCM 加密迁移
+        2: _migrate_v2_to_v3,  # v2 -> v3：补充加密 ikuai.token / mihosts.token
     }
 
     @classmethod
@@ -482,7 +518,7 @@ class ConfigManager:
 
     def __init__(self, path: str = CONFIG_PATH):
         self._path = path
-        self._lock = Lock()
+        self._lock = RLock()
         self._data: dict = {}
         self._loaded = False
 
@@ -535,26 +571,34 @@ class ConfigManager:
 
     def save(self, data: Optional[dict] = None):
         """
-        保存配置到 YAML（线程安全，带文件锁）
+        保存配置到 YAML（线程安全，带文件锁与原子替换，避免中断导致空文件）
 
         Args:
             data: 要保存的数据，None 时保存当前内存中的配置
         """
-        if data is None:
-            data = self._data
-
-        os.makedirs(os.path.dirname(self._path), exist_ok=True)
+        parent_dir = os.path.dirname(self._path)
+        if parent_dir:
+            os.makedirs(parent_dir, exist_ok=True)
 
         with self._lock:
-            with file_lock(LOCK_FILE):
-                with open(self._path, "w", encoding="utf-8") as f:
+            snapshot = self._deep_copy(self._data if data is None else data)
+            lock_path = self._path + ".lock"
+            tmp_path = self._path + ".tmp"
+            with file_lock(lock_path):
+                with open(tmp_path, "w", encoding="utf-8") as f:
                     yaml.safe_dump(
-                        data,
+                        snapshot,
                         f,
                         allow_unicode=True,
                         default_flow_style=False,
                         sort_keys=False,
                     )
+                    f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except OSError:
+                        pass
+                os.replace(tmp_path, self._path)
         logger.info(f"配置已保存：{self._path}")
 
     def _merge_defaults(self, loaded: dict) -> dict:
@@ -631,13 +675,14 @@ class Config:
             config.get("nonexistent", default=0)   # -> 0
         """
         keys = key.split(".")
-        value = self._data
-        for k in keys:
-            if isinstance(value, dict) and k in value:
-                value = value[k]
-            else:
-                return default
-        return value
+        with self._manager._lock:
+            value = self._data
+            for k in keys:
+                if isinstance(value, dict) and k in value:
+                    value = value[k]
+                else:
+                    return default
+            return value
 
     def set(self, key: str, value: Any):
         """
@@ -647,39 +692,45 @@ class Config:
             config.set("cfst.threads", 10)
         """
         keys = key.split(".")
-        target = self._data
-        for k in keys[:-1]:
-            if k not in target:
-                target[k] = {}
-            target = target[k]
-        target[keys[-1]] = value
+        with self._manager._lock:
+            target = self._data
+            for k in keys[:-1]:
+                if k not in target or not isinstance(target[k], dict):
+                    target[k] = {}
+                target = target[k]
+            target[keys[-1]] = value
 
     def delete(self, key: str):
         """删除配置值，支持点号路径；路径不存在时静默跳过。"""
         keys = key.split(".")
-        target = self._data
-        for k in keys[:-1]:
-            if not isinstance(target, dict) or k not in target:
-                return
-            target = target[k]
-        if isinstance(target, dict):
-            target.pop(keys[-1], None)
+        with self._manager._lock:
+            target = self._data
+            for k in keys[:-1]:
+                if not isinstance(target, dict) or k not in target:
+                    return
+                target = target[k]
+            if isinstance(target, dict):
+                target.pop(keys[-1], None)
 
     def get_all(self) -> dict:
         """获取完整配置副本"""
-        return self._manager._deep_copy(self._data)
+        with self._manager._lock:
+            return self._manager._deep_copy(self._data)
 
     def update(self, data: dict):
         """批量更新配置（深度合并，仅修改内存）"""
-        ConfigManager._deep_update(self._data, data)
+        with self._manager._lock:
+            ConfigManager._deep_update(self._data, data)
 
     def save(self):
         """持久化当前配置到文件"""
-        self._manager.save(self._data)
+        with self._manager._lock:
+            self._manager.save(self._data)
 
     def reload(self):
         """从文件重新加载配置"""
-        self._data, _ = self._manager.load()
+        with self._manager._lock:
+            self._data, _ = self._manager.load()
 
 
 # 全局单例

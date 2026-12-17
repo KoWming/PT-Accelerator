@@ -80,7 +80,7 @@ async def test_webdav_connection(
     """测试 WebDAV 连接，不保存配置。"""
     current_cfg = backup_service._get_config()
     password = req.webdav_password
-    if not password:
+    if not password or password == "********":
         # 从配置读取时需要解密
         password = decrypt_secret(current_cfg.get("webdav_password", ""))
 
@@ -202,7 +202,12 @@ async def restore_backup(
     if result["success"]:
         logger.info(f"备份已恢复，操作用户：{session['username']}，备份 ID：{backup_id}")
         return ApiResponse(
-            data=BackupRestoreOut().model_dump()
+            message=result.get("message", "备份已恢复"),
+            data=BackupRestoreOut(
+                message=result.get("message", "备份已恢复"),
+                restored_files=result.get("restored_files", []),
+                key_mismatch=bool(result.get("key_mismatch", False)),
+            ).model_dump(),
         ).model_dump()
     else:
         raise HTTPException(status_code=400, detail=result["message"])

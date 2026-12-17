@@ -54,7 +54,8 @@ def _mask_passwords(cfg: dict) -> dict:
             for key, item in value.items():
                 lower_key = key.lower()
                 if any(sk in lower_key for sk in sensitive_keys):
-                    value[key] = "********"
+                    if item not in (None, ""):
+                        value[key] = "********"
                 else:
                     _mask_recursive(item)
         elif isinstance(value, list):
@@ -139,10 +140,20 @@ async def update_config(
 
         config.set("auth.username", username)
 
-    valid_toplevel = {
-        "app", "cfst", "hosts",
-        "downloaders", "scheduler", "backup", "notify", "ikuai", "mihosts",
+    # 仅允许更新 auth.username 与安全的基础 app 字段；
+    # 其余模块（hosts / downloaders / backup / notify / ikuai / mihosts / cfst / scheduler）
+    # 包含路径白名单校验或敏感凭据加密，必须走各自专用接口。
+    dedicated_section_hints = {
+        "hosts": "/api/hosts/config",
+        "downloaders": "/api/clients",
+        "scheduler": "/api/scheduler/jobs",
+        "backup": "/api/backup/config",
+        "notify": "/api/notify",
+        "ikuai": "/api/ikuai/save",
+        "mihosts": "/api/mihosts/save",
+        "cfst": "/api/cfst/config",
     }
+    allowed_app_keys = {"debug", "https_proxy"}
 
     update_payload = {
         key: value
@@ -151,16 +162,32 @@ async def update_config(
     }
 
     errors = []
-    for key in update_payload.keys():
-        if key not in valid_toplevel:
+    sanitized_payload = {}
+    for key, value in update_payload.items():
+        if key in dedicated_section_hints:
+            errors.append(
+                f"配置节 {key} 不支持通过通用配置接口修改，请使用专用接口 {dedicated_section_hints[key]}"
+            )
+        elif key == "app":
+            if not isinstance(value, dict):
+                errors.append("app 配置必须为对象")
+                continue
+            unsupported_app_keys = [k for k in value.keys() if k not in allowed_app_keys]
+            if unsupported_app_keys:
+                errors.append(f"app 节不支持修改字段: {', '.join(unsupported_app_keys)}")
+                continue
+            sanitized_payload["app"] = {
+                k: bool(v) for k, v in value.items()
+            }
+        else:
             errors.append(f"不支持的配置节: {key}")
 
     if errors:
         raise HTTPException(status_code=400, detail="; ".join(errors))
 
     # 深度合并到内存配置
-    if update_payload:
-        config.update(update_payload)
+    if sanitized_payload:
+        config.update(sanitized_payload)
     config.save()
 
     logger.info(f"配置更新完成，操作用户：{session['username']}")
@@ -199,7 +226,8 @@ async def change_password(
             raise HTTPException(status_code=400, detail="旧密码错误")
 
 
-    # 设置新密码
+    # 设置新密码（保留最新配置的用户名，避免同时修改用户名和密码时被旧会话用户名回滚）
+    target_username = str(config.get("auth.username", default="") or "").strip() or session["username"]
     new_hash, new_salt = hash_password(req.new_password)
     reset_key_hash = None
     reset_token_hash = None
@@ -208,13 +236,15 @@ async def change_password(
         reset_key_hash, reset_token_hash = provision_admin_reset_artifacts(admin_reset_key)
     except ValueError:
         pass
-    mark_auth_initialized(session["username"], new_hash, new_salt, reset_key_hash, reset_token_hash)
+    mark_auth_initialized(target_username, new_hash, new_salt, reset_key_hash, reset_token_hash)
     config.save()
 
-    # 改密码后撤销该用户所有旧会话（包括当前会话），需重新登录
+    # 改密码后撤销该用户所有旧会话（包括改名前后的用户名会话），需重新登录
     revoked = revoke_user_sessions(session["username"])
+    if target_username != session["username"]:
+        revoked += revoke_user_sessions(target_username)
     if revoked:
         logger.info(f"密码修改后已撤销 {revoked} 个旧会话，需重新登录")
 
-    logger.info(f"密码修改成功，操作用户：{session['username']}")
+    logger.info(f"密码修改成功，操作用户：{target_username}")
     return ApiResponse(message="密码已修改，请重新登录").model_dump()

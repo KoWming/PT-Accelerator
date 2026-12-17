@@ -33,6 +33,7 @@ export interface DownloaderIn {
 }
 
 export interface DownloaderTestIn {
+    client_id?: string;
     type: DownloaderType;
     host: string;
     port: number;

@@ -149,6 +149,7 @@ export const useClientStore = defineStore('clients', {
         // 测试连接（临时配置）- host 直接包含完整地址
         async testConnectionConfig(config: Downloader) {
             const result = await clients.testByConfig({
+                client_id: config.id || undefined,
                 type: config.type as any,
                 host: config.host,
                 port: config.port,

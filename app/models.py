@@ -259,6 +259,11 @@ class HostsIpListOut(BaseModel):
     total: int
 
 
+class HostsContentIn(BaseModel):
+    """直接写入 Hosts 文件内容（请求）"""
+    content: str = ""
+
+
 class HostsUpdateIn(BaseModel):
     """手动更新 Hosts（请求）"""
     force: bool = Field(default=False, description="强制更新，忽略缓存")
@@ -362,8 +367,8 @@ class DownloaderIn(BaseModel):
     host: str
     port: int = Field(ge=1, le=65535)
     username: str = ""
-    password: str = ""
-    apikey: str = ""
+    password: Optional[str] = None
+    apikey: Optional[str] = None
     enabled: bool = True
     version: Optional[str] = None  # 可选，用于保存下载器版本
 
@@ -395,11 +400,12 @@ class DownloaderDeleteOut(BaseModel):
 
 class DownloaderTestIn(BaseModel):
     """测试下载器连接（请求）"""
+    client_id: Optional[str] = None
     type: str
     host: str
     port: int
-    username: str
-    password: str
+    username: str = ""
+    password: str = ""
     apikey: str = ""
 
 
@@ -448,6 +454,8 @@ class BackupRestoreIn(BaseModel):
 
 class BackupRestoreOut(BaseModel):
     message: str = "恢复任务已提交"
+    restored_files: list[str] = Field(default_factory=list)
+    key_mismatch: bool = False
 
 
 class BackupDeleteOut(BaseModel):

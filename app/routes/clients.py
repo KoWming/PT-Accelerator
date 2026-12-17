@@ -173,8 +173,8 @@ async def update_client(
             host=req.host,
             port=req.port,
             username=req.username or "",
-            password=req.password or "",
-            apikey=req.apikey or "",
+            password=req.password,
+            apikey=req.apikey,
             enabled=req.enabled,
             version=req.version,
         )
@@ -253,5 +253,6 @@ async def test_client_by_config(
         username=req.username or "",
         password=req.password or "",
         apikey=req.apikey or "",
+        client_id=req.client_id,
     )
     return ApiResponse(data=result).model_dump()

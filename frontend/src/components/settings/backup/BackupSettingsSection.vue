@@ -113,7 +113,7 @@
                 <span v-if="runningBackup" class="spinner-border spinner-border-sm me-2"></span>
                 <i v-else class="bx bx-play-circle me-2"></i>立即备份
               </button>
-              <button type="button" class="settings-action-btn settings-action-warning justify-content-center" @click="$emit('open-modal')" :disabled="loadingBackups || !backupForm.webdav_url">
+              <button type="button" class="settings-action-btn settings-action-warning justify-content-center" @click="$emit('open-modal')" :disabled="loadingBackups">
                 <span v-if="loadingBackups" class="spinner-border spinner-border-sm me-2"></span>
                 <i v-else class="bx bx-reset me-2"></i>备份恢复
               </button>

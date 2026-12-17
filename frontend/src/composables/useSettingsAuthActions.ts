@@ -1,5 +1,7 @@
 import { settings } from '@/api';
 import type { Ref } from 'vue';
+import { useRouter } from 'vue-router';
+import { useAuthStore } from '@/stores/auth';
 import type { AuthFormState, PageFeedback, SettingPageKey } from '@/types/settings';
 import { getErrorMessage } from '@/utils/error';
 
@@ -29,6 +31,9 @@ export const useSettingsAuthActions = ({
   markPageDataStale,
   setPageStatusBanner,
 }: UseSettingsAuthActionsOptions) => {
+  const router = useRouter();
+  const authStore = useAuthStore();
+
   const reloadAuthSection = async (
     title: string,
     message: string,
@@ -79,11 +84,23 @@ export const useSettingsAuthActions = ({
       if (authForm.new_password) {
         await settings.changePassword(authForm.new_password, authForm.current_password || undefined);
         authInitialized.value = true;
+        authForm.current_password = '';
+        authForm.new_password = '';
+        authForm.confirm_password = '';
+        authStore.user = null;
+        authStore.isAuthenticated = false;
+        toast.success('密码已修改，请使用新凭据重新登录');
+        await router.replace('/login');
+        return;
+      }
+
+      if (authStore.user) {
+        authStore.user = { username };
       }
 
       await reloadAuthSection(
         '安全与认证已保存',
-        wasInitialized ? '管理员账号与密码策略已更新。' : '管理员初始化已完成，后续请使用当前凭据登录后台。',
+        wasInitialized ? '管理员账号设置已更新。' : '管理员初始化已完成，后续请使用当前凭据登录后台。',
         wasInitialized ? '管理员设置已保存' : '管理员初始化已完成'
       );
 

@@ -112,14 +112,9 @@ class CloudflareDetector:
         if not domain:
             return default_result
 
-        cached = self._get_cached(domain)
-        if cached:
-            result = cached.copy()
-            result["cached"] = True
-            return result
-
+        # 白名单优先于内存缓存，确保增删 Cloudflare 白名单后立即生效
         whitelist = self._get_whitelist()
-        if domain in whitelist:
+        if domain in whitelist or self._domain_without_port(domain) in whitelist:
             result = {
                 **default_result,
                 "is_cloudflare": True,
@@ -137,6 +132,16 @@ class CloudflareDetector:
             }
             self._cache_result(result)
             return result.copy()
+
+        cached = self._get_cached(domain)
+        if cached:
+            # 若缓存曾来自白名单但现已从白名单移除，则忽略旧缓存重新检测
+            if cached.get("source") in ("whitelist", "main_domain_whitelist"):
+                self._cache.pop(domain, None)
+            else:
+                result = cached.copy()
+                result["cached"] = True
+                return result
 
         resolved_ips = self._resolve_ips(domain)
         if any(self._is_cloudflare_ip(ip) for ip in resolved_ips):
@@ -193,6 +198,22 @@ class CloudflareDetector:
     def is_cloudflare_domain(self, value: str) -> bool:
         """仅返回布尔判断结果。"""
         return bool(self.detect(value)["is_cloudflare"])
+
+    def clear_cache(self) -> None:
+        """清空域名检测内存缓存（白名单变更时调用）。"""
+        self._cache.clear()
+
+    def is_whitelisted(self, value: str, whitelist: set[str] | None = None) -> bool:
+        """判断域名（含主域名）是否命中 Cloudflare 白名单。"""
+        domain = self._normalize_domain(value)
+        if not domain:
+            return False
+        wl = self._get_whitelist() if whitelist is None else whitelist
+        host = self._domain_without_port(domain)
+        if domain in wl or host in wl:
+            return True
+        main_domain = self._get_main_domain(domain)
+        return bool(main_domain and main_domain in wl)
 
     def _get_cached(self, domain: str) -> dict | None:
         cached = self._cache.get(domain)

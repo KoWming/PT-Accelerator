@@ -6,6 +6,7 @@ import hashlib
 import os
 import re
 import shutil
+import threading
 import time
 import yaml
 from collections import defaultdict
@@ -16,11 +17,39 @@ from typing import Optional
 import httpx
 
 from app.config import config
+from app.utils.file_lock import file_lock
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 WORKSPACE_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 HOSTS_HISTORY_PATH = Path(WORKSPACE_ROOT) / "config" / "hosts_history.yaml"
+_HOSTS_IO_LOCK = threading.RLock()
+
+
+def get_allowed_hosts_paths() -> set[Path]:
+    """返回允许写入的 Hosts 路径白名单（含环境变量 EXTRA_HOSTS_PATHS）。"""
+    allowed = {
+        Path("/etc/hosts").resolve(),
+        Path("C:\\Windows\\System32\\drivers\\etc\\hosts").resolve(),
+    }
+    extra = os.environ.get("EXTRA_HOSTS_PATHS", "")
+    if extra:
+        for item in extra.replace(";", "\n").splitlines():
+            item = item.strip()
+            if item:
+                allowed.add(Path(item).resolve())
+    return allowed
+
+
+def validate_hosts_target_path(target_path: str) -> Path:
+    """校验目标 Hosts 路径是否在白名单内，防止任意文件覆写。"""
+    resolved = Path(target_path).resolve()
+    if resolved not in get_allowed_hosts_paths():
+        raise ValueError(
+            f"不允许的 hosts 文件路径：{target_path}。"
+            "如需使用自定义路径，请通过环境变量 EXTRA_HOSTS_PATHS 配置。"
+        )
+    return resolved
 
 
 
@@ -64,8 +93,8 @@ class HostsService:
         Raises: ValueError("duplicate") 如果 URL 重复
         Raises: ValueError("format") 如果 URL 格式无效
         """
-        # URL 格式基本校验
-        if not url.startswith(("http://", "https://", "ftp://")):
+        # URL 格式基本校验（仅支持 HTTP/HTTPS）
+        if not url.startswith(("http://", "https://")):
             raise ValueError("format", f"无效的 URL 格式: {url}")
 
         # 重复检查
@@ -104,8 +133,8 @@ class HostsService:
                 new_url = url if url is not None else s.get("url", "")
                 new_enabled = enabled if enabled is not None else s.get("enabled", True)
 
-                # URL 格式校验
-                if not new_url.startswith(("http://", "https://", "ftp://")):
+                # URL 格式校验（仅支持 HTTP/HTTPS）
+                if not new_url.startswith(("http://", "https://")):
                     raise ValueError("format", f"无效的 URL 格式: {new_url}")
                 # URL 重复检查（排除自身）
                 for j, other in enumerate(sources):
@@ -343,38 +372,44 @@ class HostsService:
                 logger.warning(f"读取 Hosts 历史中的源域名映射失败：{e}")
         return {}
 
+    def _write_history_yaml_locked(self, data: dict):
+        HOSTS_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+        temp_path = HOSTS_HISTORY_PATH.with_suffix(".yaml.tmp")
+        with file_lock(str(HOSTS_HISTORY_PATH) + ".lock"):
+            with temp_path.open("w", encoding="utf-8") as f:
+                yaml.safe_dump(data, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+            os.replace(temp_path, HOSTS_HISTORY_PATH)
+
     def save_source_domains(self, source_id: str, domains: list[str]):
         """持久化单个源的域名列表缓存"""
-        try:
-            loaded = {}
-            if HOSTS_HISTORY_PATH.exists():
-                with HOSTS_HISTORY_PATH.open("r", encoding="utf-8") as f:
-                    loaded = yaml.safe_load(f) or {}
-            
-            source_domains = loaded.setdefault("source_domains", {})
-            source_domains[source_id] = sorted(list(set(domains)))
-            
-            HOSTS_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
-            with HOSTS_HISTORY_PATH.open("w", encoding="utf-8") as f:
-                yaml.safe_dump(loaded, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
-        except Exception as e:
-            logger.warning(f"保存 Hosts 源域名缓存失败：{e}")
+        with _HOSTS_IO_LOCK:
+            try:
+                loaded = {}
+                if HOSTS_HISTORY_PATH.exists():
+                    with HOSTS_HISTORY_PATH.open("r", encoding="utf-8") as f:
+                        loaded = yaml.safe_load(f) or {}
+
+                source_domains = loaded.setdefault("source_domains", {})
+                source_domains[source_id] = sorted(list(set(domains)))
+                self._write_history_yaml_locked(loaded)
+            except Exception as e:
+                logger.warning(f"保存 Hosts 源域名缓存失败：{e}")
 
     def delete_source_domains_cache(self, source_id: str):
         """删除指定源的域名缓存"""
-        try:
-            if not HOSTS_HISTORY_PATH.exists():
-                return
-            with HOSTS_HISTORY_PATH.open("r", encoding="utf-8") as f:
-                loaded = yaml.safe_load(f) or {}
-            
-            source_domains = loaded.get("source_domains", {})
-            if source_id in source_domains:
-                del source_domains[source_id]
-                with HOSTS_HISTORY_PATH.open("w", encoding="utf-8") as f:
-                    yaml.safe_dump(loaded, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
-        except Exception as e:
-            logger.warning(f"删除 Hosts 源域名缓存失败：{e}")
+        with _HOSTS_IO_LOCK:
+            try:
+                if not HOSTS_HISTORY_PATH.exists():
+                    return
+                with HOSTS_HISTORY_PATH.open("r", encoding="utf-8") as f:
+                    loaded = yaml.safe_load(f) or {}
+
+                source_domains = loaded.get("source_domains", {})
+                if source_id in source_domains:
+                    del source_domains[source_id]
+                    self._write_history_yaml_locked(loaded)
+            except Exception as e:
+                logger.warning(f"删除 Hosts 源域名缓存失败：{e}")
 
     def save_history_ips(self, mapping: dict[str, str], excluded_domains: set[str] | None = None):
         """持久化最近一次成功写入的域名 IP 历史。"""
@@ -384,18 +419,17 @@ class HostsService:
             for domain, ip in mapping.items()
             if domain and domain not in excluded and ip and self._is_valid_ip(ip)
         }
-        loaded = {}
-        if HOSTS_HISTORY_PATH.exists():
-            try:
-                with HOSTS_HISTORY_PATH.open("r", encoding="utf-8") as f:
-                    loaded = yaml.safe_load(f) or {}
-            except Exception as e:
-                logger.warning(f"读取 Hosts 历史文件失败：{e}")
+        with _HOSTS_IO_LOCK:
+            loaded = {}
+            if HOSTS_HISTORY_PATH.exists():
+                try:
+                    with HOSTS_HISTORY_PATH.open("r", encoding="utf-8") as f:
+                        loaded = yaml.safe_load(f) or {}
+                except Exception as e:
+                    logger.warning(f"读取 Hosts 历史文件失败：{e}")
 
-        loaded["history"] = history
-        HOSTS_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with HOSTS_HISTORY_PATH.open("w", encoding="utf-8") as f:
-            yaml.safe_dump(loaded, f, allow_unicode=True, default_flow_style=False, sort_keys=False)
+            loaded["history"] = history
+            self._write_history_yaml_locked(loaded)
 
 
 
@@ -615,70 +649,68 @@ class HostsService:
 
 
     def write_hosts(self, mapping: dict[str, str], tracker_mapping: dict[str, str] | None = None):
-        """写入 Hosts 文件（带备份，仅替换 PT-Accelerator 管理分区）"""
-        hosts_path = self.get_hosts_path()
-        if self.get_backup_enabled() and os.path.exists(hosts_path):
-            backup_path = hosts_path + ".bak"
-            shutil.copy2(hosts_path, backup_path)
-            logger.info(f"Hosts 备份已创建：{self._to_log_path(backup_path)}")
+        """写入 Hosts 文件（带路径白名单校验、线程互斥锁与备份，仅替换 PT-Accelerator 管理分区）"""
+        with _HOSTS_IO_LOCK:
+            hosts_path = str(validate_hosts_target_path(self.get_hosts_path()))
+            if self.get_backup_enabled() and os.path.exists(hosts_path):
+                backup_path = hosts_path + ".bak"
+                shutil.copy2(hosts_path, backup_path)
+                logger.info(f"Hosts 备份已创建：{self._to_log_path(backup_path)}")
 
-        existing_content = self.get_hosts_content()
+            existing_content = self.get_hosts_content()
 
-        base_content = self._strip_managed_block(existing_content)
-        tracker_mapping = tracker_mapping or {}
-        tracker_domains = set(tracker_mapping.keys())
-        managed_mapping = {
-            domain: ip
-            for domain, ip in mapping.items()
-            if domain not in tracker_domains
-        }
-        managed_block = self._render_project_block(tracker_mapping, managed_mapping)
+            base_content = self._strip_managed_block(existing_content)
+            tracker_mapping = tracker_mapping or {}
+            tracker_domains = set(tracker_mapping.keys())
+            managed_mapping = {
+                domain: ip
+                for domain, ip in mapping.items()
+                if domain not in tracker_domains
+            }
+            managed_block = self._render_project_block(tracker_mapping, managed_mapping)
 
-        if base_content.strip():
-            content = base_content.rstrip() + "\n\n" + managed_block + "\n"
-        else:
-            content = managed_block + "\n"
+            if base_content.strip():
+                content = base_content.rstrip() + "\n\n" + managed_block + "\n"
+            else:
+                content = managed_block + "\n"
 
-        with open(hosts_path, "w", encoding="utf-8") as f:
-            f.write(content)
-        logger.info(
-            f"Hosts 文件已写入管理分区：{self._to_log_path(hosts_path)}（tracker {len(tracker_mapping)} 条，managed hosts {len(managed_mapping)} 条）"
-        )
+            with open(hosts_path, "w", encoding="utf-8") as f:
+                f.write(content)
+            logger.info(
+                f"Hosts 文件已写入管理分区：{self._to_log_path(hosts_path)}（tracker {len(tracker_mapping)} 条，managed hosts {len(managed_mapping)} 条）"
+            )
 
     def clear_project_blocks(self):
         """清空当前 Hosts 文件中由项目写入的管理分区。"""
-        hosts_path = self.get_hosts_path()
-        existing_content = self.get_hosts_content()
-        cleared_content = self._strip_managed_block(existing_content)
+        with _HOSTS_IO_LOCK:
+            hosts_path = str(validate_hosts_target_path(self.get_hosts_path()))
+            existing_content = self.get_hosts_content()
+            cleared_content = self._strip_managed_block(existing_content)
 
-        if self.get_backup_enabled() and os.path.exists(hosts_path):
-            backup_path = hosts_path + ".bak"
-            shutil.copy2(hosts_path, backup_path)
-            logger.info(f"Hosts 备份已创建：{self._to_log_path(backup_path)}")
+            if self.get_backup_enabled() and os.path.exists(hosts_path):
+                backup_path = hosts_path + ".bak"
+                shutil.copy2(hosts_path, backup_path)
+                logger.info(f"Hosts 备份已创建：{self._to_log_path(backup_path)}")
 
-        final_content = (cleared_content.rstrip() + "\n") if cleared_content.strip() else ""
-        with open(hosts_path, "w", encoding="utf-8") as f:
-            f.write(final_content)
-        logger.info(f"Hosts 文件中的项目管理分区已清空：{self._to_log_path(hosts_path)}")
-
-
-
-
-
+            final_content = (cleared_content.rstrip() + "\n") if cleared_content.strip() else ""
+            with open(hosts_path, "w", encoding="utf-8") as f:
+                f.write(final_content)
+            logger.info(f"Hosts 文件中的项目管理分区已清空：{self._to_log_path(hosts_path)}")
 
     def write_hosts_content(self, content: str):
         """
-        直接写入 Hosts 文件内容（带备份）
+        直接写入 Hosts 文件内容（带路径白名单校验、互斥锁与备份）
         """
-        hosts_path = self.get_hosts_path()
-        if self.get_backup_enabled() and os.path.exists(hosts_path):
-            backup_path = hosts_path + ".bak"
-            shutil.copy2(hosts_path, backup_path)
-            logger.info(f"Hosts 备份已创建：{self._to_log_path(backup_path)}")
+        with _HOSTS_IO_LOCK:
+            hosts_path = str(validate_hosts_target_path(self.get_hosts_path()))
+            if self.get_backup_enabled() and os.path.exists(hosts_path):
+                backup_path = hosts_path + ".bak"
+                shutil.copy2(hosts_path, backup_path)
+                logger.info(f"Hosts 备份已创建：{self._to_log_path(backup_path)}")
 
-        with open(hosts_path, "w", encoding="utf-8") as f:
-            f.write(content)
-        logger.info(f"Hosts 文件内容已直接写入：{self._to_log_path(hosts_path)}")
+            with open(hosts_path, "w", encoding="utf-8") as f:
+                f.write(content)
+            logger.info(f"Hosts 文件内容已直接写入：{self._to_log_path(hosts_path)}")
 
 
 

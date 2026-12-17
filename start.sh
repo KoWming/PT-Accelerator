@@ -50,6 +50,17 @@ if [ -z "$LOCAL_IP" ]; then
     LOCAL_IP="127.0.0.1"
 fi
 
+# 检查前端构建产物
+if [ ! -f "frontend/dist/index.html" ] && [ ! -f "dist/index.html" ]; then
+    if command -v npm >/dev/null 2>&1 && [ -f "frontend/package.json" ]; then
+        echo "[信息] 未检测到前端构建产物，正在自动构建 frontend/dist..."
+        (cd frontend && npm ci && npm run build)
+    else
+        echo "[警告] 未检测到 frontend/dist 或 dist，且本机未安装 npm，启动后仅 API 可用。请先执行: cd frontend && npm ci && npm run build"
+    fi
+    echo
+fi
+
 # 启动服务（统一走项目主入口）
 echo "[步骤 4/4] 启动应用服务..."
 echo "--------------------------------------------------"
