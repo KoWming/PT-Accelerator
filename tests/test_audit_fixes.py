@@ -603,10 +603,13 @@ def test_hosts_add_source_rejects_ftp(monkeypatch):
 def test_logs_clear_raises_500_on_io_error(monkeypatch):
     from app.routes import logs as logs_route
 
+    real_open = open
     monkeypatch.setattr(logs_route.os.path, "exists", lambda p: True)
 
-    def boom(*a, **kw):
-        raise PermissionError("denied")
+    def boom(file, *a, **kw):
+        if str(file) == str(logs_route.LOG_FILE):
+            raise PermissionError("denied")
+        return real_open(file, *a, **kw)
 
     monkeypatch.setattr("builtins.open", boom)
     with pytest.raises(HTTPException) as exc:
@@ -740,8 +743,6 @@ def test_config_manager_save_is_atomic_and_thread_safe(tmp_path):
 
 
 def test_main_reload_excludes_config_directory():
-    import pathlib
-
     main_src = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
     assert '"config/*"' in main_src
 

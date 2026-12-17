@@ -366,7 +366,7 @@ class DownloaderIn(BaseModel):
     type: str = Field(description="qbittorrent | transmission")
     host: str
     port: int = Field(ge=1, le=65535)
-    username: str = ""
+    username: Optional[str] = ""
     password: Optional[str] = None
     apikey: Optional[str] = None
     enabled: bool = True
@@ -404,9 +404,9 @@ class DownloaderTestIn(BaseModel):
     type: str
     host: str
     port: int
-    username: str = ""
-    password: str = ""
-    apikey: str = ""
+    username: Optional[str] = ""
+    password: Optional[str] = ""
+    apikey: Optional[str] = ""
 
 
 # ==================== Backup ====================

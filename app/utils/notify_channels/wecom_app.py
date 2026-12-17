@@ -30,6 +30,7 @@ class WecomAppChannel:
 
         corpid, corpsecret, touser, agentid = parts[:4]
         media_id = parts[4] if len(parts) > 4 else ""
+        access_token = ""
 
         try:
             access_token = self._get_access_token(corpid, corpsecret)
@@ -71,7 +72,7 @@ class WecomAppChannel:
                     return True
                 logger.error(f"企业微信应用通知发送失败，状态码：{response.status_code}，响应：{response.text}")
         except Exception as e:
-            logger.error(f"企业微信应用通知发送异常：{redact_error(e, corpsecret, access_token if 'access_token' in locals() else '')}")
+            logger.error(f"企业微信应用通知发送异常：{redact_error(e, corpsecret, access_token)}")
 
         return False
 
