@@ -6,7 +6,6 @@ export interface AdGuardConfig {
     username: string;
     password: string;
     verify_tls: boolean;
-    multi_ip: number;
 }
 
 export interface AdGuardDnsRecord {

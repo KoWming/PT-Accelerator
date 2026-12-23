@@ -351,7 +351,8 @@ DEFAULT_CONFIG: dict = {
         "username": "",
         "password": "",
         "verify_tls": True,
-        "multi_ip": 3,
+        # 每域名同步 IP 数已固定为 1（不支持修改）；键位保留以兼容旧配置与 schema，避免未知键
+        "multi_ip": 1,
     },
     "ikuai": {
         "api_version": "legacy",

@@ -55,7 +55,6 @@ def get_adguard_service(
     username: str | None = None,
     password: str | None = None,
     verify_tls: bool | None = None,
-    multi_ip: int | None = None,
 ) -> AdGuardHomeService | None:
     """创建 AdGuard Home 服务实例（参数缺省时取配置）。"""
     resolved_host = _normalize_host(host if host is not None else config.get("adguard.host", ""))
@@ -67,16 +66,11 @@ def get_adguard_service(
     resolved_verify = (
         verify_tls if verify_tls is not None else bool(config.get("adguard.verify_tls", True))
     )
-    try:
-        resolved_multi = int(multi_ip) if multi_ip is not None else int(config.get("adguard.multi_ip", 3) or 3)
-    except (TypeError, ValueError):
-        resolved_multi = 3
     service = AdGuardHomeService(
         host=resolved_host,
         username=resolved_username,
         password=resolved_password,
         verify_tls=resolved_verify,
-        multi_ip=resolved_multi,
     )
     return service if service.is_enabled else None
 
@@ -108,7 +102,6 @@ def get_status(session: dict = Depends(verify_session)):
         "host": config.get("adguard.host", ""),
         "username": config.get("adguard.username", ""),
         "verify_tls": bool(config.get("adguard.verify_tls", True)),
-        "multi_ip": int(config.get("adguard.multi_ip", 3) or 3),
         "password": "********" if password else "",
     }
 
@@ -153,11 +146,6 @@ def save_config(
     host = _normalize_host(body.get("host", ""))
     username = str(body.get("username", "") or "").strip()
     verify_tls = bool(body.get("verify_tls", config.get("adguard.verify_tls", True)))
-    try:
-        multi_ip = int(body.get("multi_ip", config.get("adguard.multi_ip", 3)) or 3)
-    except (TypeError, ValueError):
-        multi_ip = 3
-    multi_ip = max(1, min(10, multi_ip))
 
     password = body.get("password", "")
     if not password or password == "********":
@@ -172,13 +160,12 @@ def save_config(
     config.set("adguard.host", host)
     config.set("adguard.username", username)
     config.set("adguard.verify_tls", verify_tls)
-    config.set("adguard.multi_ip", multi_ip)
     if body.get("password") and body["password"] != "********":
         config.set("adguard.password", encrypt_secret(body["password"]))
     config.save()
 
     if enabled and host and username and password:
-        service = get_adguard_service(host=host, username=username, password=password, verify_tls=verify_tls, multi_ip=multi_ip)
+        service = get_adguard_service(host=host, username=username, password=password, verify_tls=verify_tls)
         if service:
             success, message = service.test_connection()
             service.close()

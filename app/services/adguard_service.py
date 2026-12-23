@@ -64,10 +64,8 @@ class AdGuardHomeService:
         self._timeout = timeout
         self._verify_tls = verify_tls
         self._state_path = state_path or STATE_PATH
-        try:
-            self._multi_ip = max(1, min(10, int(multi_ip)))
-        except (TypeError, ValueError):
-            self._multi_ip = 1
+        # 每域名同步 IP 数固定为 1（功能已下线）；multi_ip 入参仅为兼容既有调用方保留，不再生效
+        self._multi_ip = 1
         self._lock = threading.Lock()
         self._logged_in = False
         self.last_sync_error = ""
@@ -202,65 +200,12 @@ class AdGuardHomeService:
         return deleted
 
     def _expand_multi_ip(self, hosts: list[dict]) -> list[dict]:
-        """为每个域名补齐多个优选 IP，降低单 IP 失效导致的整体不可用。
+        """单域名固定只同步 1 条 A 记录（多 IP 展开功能已下线）。
 
-        CFST 每次优选会产出多条候选（result.csv，按下载速度降序），原逻辑只写最优 1 条，
-        该 IP 一旦被墙或拥塞，域名即整体不可用。这里按 multi_ip 为每个域名追加 Top N 候选，
-        AdGuard 会返回多条 A 记录，客户端可自行切换。
+        方法签名保留以兼容既有调用方；无论实例 multi_ip 取值如何，均直接返回原始 hosts，
+        即每个域名只写入 CFST 优选出的一条 IP。
         """
-        if self._multi_ip <= 1 or not hosts:
-            return hosts
-        try:
-            from app.services.cfst_service import cfst_service
-            rows = cfst_service.get_results() or []
-        except Exception as exc:
-            logger.warning(f"读取 CFST 优选结果失败，按单 IP 同步：{exc}")
-            return hosts
-
-        ranked: list[tuple[float, str]] = []
-        for row in rows:
-            if not isinstance(row, dict) or row.get("error"):
-                continue
-            ip = str(row.get("ip") or "").strip()
-            if not ip:
-                continue
-            try:
-                loss = float(row.get("loss_rate") or 0)
-                speed = float(row.get("download_speed") or 0)
-            except (TypeError, ValueError):
-                loss, speed = 0.0, 0.0
-            if loss >= 1:
-                continue
-            ranked.append((speed, ip))
-        ranked.sort(key=lambda item: -item[0])
-
-        candidates: list[str] = []
-        for _, ip in ranked:
-            if ip not in candidates:
-                candidates.append(ip)
-        if len(candidates) < 2:
-            return hosts
-
-        expanded: list[dict] = []
-        seen: set[tuple[str, str]] = set()
-        for host in hosts:
-            domain = str(host.get("domain") or "").strip()
-            ip = str(host.get("ip") or "").strip()
-            if not domain or not ip:
-                continue
-            picks = [ip]
-            for cand in candidates:
-                if len(picks) >= self._multi_ip:
-                    break
-                if cand not in picks:
-                    picks.append(cand)
-            for pick in picks:
-                key = (domain, pick)
-                if key in seen:
-                    continue
-                seen.add(key)
-                expanded.append({"domain": domain, "ip": pick})
-        return expanded
+        return hosts
 
     def sync_hosts_to_dns(self, hosts: list[dict]) -> bool:
         """

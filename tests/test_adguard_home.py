@@ -26,7 +26,8 @@ def test_default_config_has_adguard_section():
     assert adguard["username"] == ""
     assert adguard["password"] == ""
     assert adguard["verify_tls"] is True
-    assert adguard["multi_ip"] == 3
+    # 每域名同步 IP 数固定为 1；键位保留以兼容旧配置与 schema
+    assert adguard["multi_ip"] == 1
     # schema 版本未被破坏
     assert CURRENT_SCHEMA_VERSION == 3
 
@@ -159,20 +160,108 @@ def test_normalize_hosts_filters_invalid_entries(tmp_path):
         service.close()
 
 
-def test_expand_multi_ip_returns_input_when_disabled(tmp_path):
+def test_multi_ip_is_fixed_to_one_and_not_configurable(tmp_path):
+    """multi_ip 入参已失效：无论传多少，服务固定按每域名 1 条记录处理。"""
     service = AdGuardHomeService(
         "http://127.0.0.1:3000",
         "admin",
         "pass",
         state_path=str(tmp_path / "state.json"),
-        multi_ip=1,
+        multi_ip=10,
     )
     hosts = [{"domain": "a.example.com", "ip": "1.1.1.1"}]
     try:
+        assert service._multi_ip == 1
         assert service._expand_multi_ip(hosts) is hosts
         assert service._expand_multi_ip([]) == []
     finally:
         service.close()
+
+
+def test_sync_writes_only_one_record_per_domain(tmp_path, monkeypatch):
+    """单域名只写入 1 条 A 记录，重复同步不会追加第二条。"""
+    service = AdGuardHomeService(
+        "http://127.0.0.1:3000",
+        "admin",
+        "pass",
+        state_path=str(tmp_path / "state.json"),
+        multi_ip=5,
+    )
+    remote: list[dict] = []
+    added: list[tuple[str, str]] = []
+
+    def fake_add(domain, answer):
+        added.append((domain, answer))
+        remote.append({"domain": domain, "answer": answer})
+        return True
+
+    monkeypatch.setattr(service, "_ensure_login", lambda: None)
+    monkeypatch.setattr(service, "_list_rewrites", lambda: [dict(item) for item in remote])
+    monkeypatch.setattr(service, "_add", fake_add)
+    monkeypatch.setattr(service, "_delete", lambda domain, answer: True)
+
+    hosts = [{"domain": "a.example.com", "ip": "1.1.1.1"}]
+    try:
+        assert service.sync_hosts_to_dns(hosts) is True
+        assert added == [("a.example.com", "1.1.1.1")]
+        assert service.last_sync_count == 1
+
+        added.clear()
+        assert service.sync_hosts_to_dns(hosts) is True
+        assert added == []
+        assert [item["answer"] for item in remote] == ["1.1.1.1"]
+    finally:
+        service.close()
+
+
+def test_status_and_save_do_not_expose_multi_ip(monkeypatch):
+    """/status 不再暴露该字段，/save 忽略请求体里的 multi_ip 且不写入配置。"""
+    from app.routes import adguard as adguard_routes
+
+    class Config:
+        def __init__(self):
+            self._data = {
+                "adguard": {
+                    "enabled": False,
+                    "host": "",
+                    "username": "",
+                    "password": "",
+                    "verify_tls": True,
+                    "multi_ip": 3,
+                }
+            }
+
+        def get(self, key, default=None):
+            section, field = key.split(".")
+            return self._data.get(section, {}).get(field, default)
+
+        def set(self, key, value):
+            section, field = key.split(".")
+            self._data.setdefault(section, {})[field] = value
+
+        def save(self):
+            pass
+
+    fake_config = Config()
+    monkeypatch.setattr(adguard_routes, "config", fake_config)
+
+    status = adguard_routes.get_status(session={})
+    assert "multi_ip" not in status
+
+    result = adguard_routes.save_config(
+        {
+            "enabled": False,
+            "host": "",
+            "username": "",
+            "verify_tls": True,
+            "multi_ip": 9,
+        },
+        session={},
+        _csrf=None,
+    )
+    assert result["success"] is True
+    # 旧配置键原样保留，请求体的 multi_ip 被丢弃
+    assert fake_config.get("adguard.multi_ip") == 3
 
 
 def test_sync_hosts_to_dns_fails_when_not_enabled(tmp_path):

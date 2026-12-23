@@ -76,18 +76,6 @@
           </label>
           <p class="text-muted mb-0">使用自签证书时可关闭验证。</p>
         </div>
-        <div class="settings-field-card settings-field-card-full">
-          <label class="form-label settings-form-label">每域名同步 IP 数</label>
-          <input
-            type="number"
-            class="form-control settings-standalone-input"
-            v-model.number="form.multi_ip"
-            min="1"
-            max="10"
-            step="1"
-          >
-          <p class="text-muted mb-0">为每个域名写入优选 Top N 个 IP，单 IP 失效时客户端可自动切换；建议 2-4，过高会加大解析抖动。</p>
-        </div>
       </div>
     </section>
 
@@ -178,7 +166,6 @@ const form = reactive({
     username: '',
     password: '',
     verify_tls: true,
-    multi_ip: 3,
 });
 
 const saving = ref(false);
@@ -210,7 +197,6 @@ const loadStatus = async () => {
         form.host = status.host || '';
         form.username = status.username || '';
         form.verify_tls = status.verify_tls !== false;
-        form.multi_ip = Number(status.multi_ip ?? 3) || 3;
         form.password = status.password || '';
     } catch (error) {
         setFeedback('danger', toMessage(error, '读取 AdGuard Home 配置失败'));
@@ -261,7 +247,6 @@ const testConnection = async () => {
             username: form.username,
             password: form.password === PASSWORD_MASK ? '' : form.password,
             verify_tls: form.verify_tls,
-            multi_ip: form.multi_ip,
         });
         setFeedback(result.success ? 'success' : 'danger', result.message || '连接测试完成');
     } catch (error) {

@@ -99,7 +99,6 @@ class HostsPipeline:
             username=config.get("adguard.username", ""),
             password=decrypt_secret(config.get("adguard.password", "")),
             verify_tls=config.get("adguard.verify_tls", True),
-            multi_ip=config.get("adguard.multi_ip", 3),
         )
         return service if service.is_enabled else None
 
