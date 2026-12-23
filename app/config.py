@@ -345,6 +345,14 @@ DEFAULT_CONFIG: dict = {
             "scheduler_error": True,
         },
     },
+    "adguard": {
+        "enabled": False,
+        "host": "",
+        "username": "",
+        "password": "",
+        "verify_tls": True,
+        "multi_ip": 3,
+    },
     "ikuai": {
         "api_version": "legacy",
         "token": "",
@@ -417,6 +425,13 @@ def _migrate_v1_to_v2(data: dict) -> dict:
         if isinstance(tok, str):
             mihosts["token"] = _enc(tok)
 
+    # --- adguard.password ---
+    adguard = data.get("adguard")
+    if isinstance(adguard, dict):
+        pw = adguard.get("password", "")
+        if isinstance(pw, str):
+            adguard["password"] = _enc(pw)
+
     # --- backup.webdav_password ---
     backup = data.get("backup")
     if isinstance(backup, dict):
@@ -456,7 +471,7 @@ def _migrate_v1_to_v2(data: dict) -> dict:
 
 def _migrate_v2_to_v3(data: dict) -> dict:
     """
-    schema v2 → v3：补充加密 ikuai.token 与 mihosts.token 明文凭据。
+    schema v2 → v3：补充加密 ikuai.token / mihosts.token / adguard.password 明文凭据。
     """
     from app.utils.secret_crypto import encrypt_secret
 
@@ -482,7 +497,12 @@ def _migrate_v2_to_v3(data: dict) -> dict:
             if legacy_enable and not mihosts.get("enabled"):
                 mihosts["enabled"] = True
 
-    logger.info("配置迁移 v2→v3 完成：ikuai/mihosts Token 已加密并统一 mihosts.enabled")
+    adguard = data.get("adguard")
+    if isinstance(adguard, dict):
+        if isinstance(adguard.get("password", ""), str):
+            adguard["password"] = _enc(adguard.get("password", ""))
+
+    logger.info("配置迁移 v2→v3 完成：ikuai/mihosts Token 与 adguard 密码已加密并统一 mihosts.enabled")
     return data
 
 

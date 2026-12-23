@@ -45,7 +45,8 @@
     </template>
 
     <!-- 小米路由器选项卡内容 -->
-    <template v-else>
+    <!-- AdGuard Home 同步已拆分为独立页面 /adguard，此处仅保留小米路由器分支 -->
+    <template v-else-if="activeRemoteTab === 'mihosts'">
       <IkuaiDnsSettingsSection
         :ikuai-dns-form="ikuaiDnsForm"
         :saving-ikuai-dns="savingIkuaiDns"

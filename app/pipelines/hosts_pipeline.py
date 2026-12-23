@@ -8,6 +8,7 @@ from urllib.parse import urlparse
 
 from app.config import config
 from app.services.hosts_service import HostsService
+from app.services.adguard_service import AdGuardHomeService
 from app.services.ikuai_service import IkuaiService
 from app.services.ikuai_v4_service import create_ikuai_service
 from app.services.mihosts_service import MiHostsService
@@ -87,6 +88,21 @@ class HostsPipeline:
         )
         return service if service.is_enabled else None
 
+    @staticmethod
+    def _create_adguard_service() -> AdGuardHomeService | None:
+        """按当前配置创建 AdGuard Home 服务实例"""
+        if not config.get("adguard.enabled", False):
+            return None
+
+        service = AdGuardHomeService(
+            host=config.get("adguard.host", ""),
+            username=config.get("adguard.username", ""),
+            password=decrypt_secret(config.get("adguard.password", "")),
+            verify_tls=config.get("adguard.verify_tls", True),
+            multi_ip=config.get("adguard.multi_ip", 3),
+        )
+        return service if service.is_enabled else None
+
     async def run(
         self,
         sources: list[dict],
@@ -102,6 +118,8 @@ class HostsPipeline:
         4. 用当前 Managed Hosts / 最近成功历史补回本轮缺失域名
         5. 将 PT-Tracker 与 Managed Hosts 源两个独立分区合并写入 Hosts 文件
         6. 同步 iKuai（可选）
+        6.1 同步小米路由器 hosts（可选）
+        6.2 同步 AdGuard Home DNS 重写（可选）
         7. 发送通知
         """
         logger.info("=== Hosts 管线开始 ===")
@@ -119,6 +137,9 @@ class HostsPipeline:
             "ikuai_sync_count": 0,
             "mihosts_synced": False,
             "mihosts_sync_count": 0,
+            "adguard_synced": False,
+            "adguard_sync_count": 0,
+            "adguard_warnings": [],
             "errors": [],
             "warnings": [],
         }
@@ -248,6 +269,26 @@ class HostsPipeline:
             elif config.get("mihosts.enabled", False):
                 logger.info("当前无 CFST Tracker 记录，跳过小米路由器 hosts 同步")
 
+            # Step 6.2: AdGuard Home 同步（AdGuard 接管 DNS 后的替代写入链路）
+            if cf_hosts:
+                adguard_service = self._create_adguard_service()
+                if adguard_service:
+                    try:
+                        adguard_ok = adguard_service.sync_hosts_to_dns(cf_hosts)
+                        result["adguard_synced"] = adguard_ok
+                        result["adguard_sync_count"] = adguard_service.last_sync_count if adguard_ok else 0
+                        result["adguard_warnings"] = list(adguard_service.last_warnings)
+                        if adguard_ok:
+                            logger.info(f"AdGuard Home 同步完成：{adguard_service.last_sync_count} 条记录")
+                        else:
+                            detail = adguard_service.last_sync_error or "未知原因"
+                            result["errors"].append(f"AdGuard Home 同步失败：{detail}")
+                            result["success"] = False
+                    finally:
+                        adguard_service.close()
+            elif config.get("adguard.enabled", False):
+                logger.info("当前无 CFST Tracker 记录，跳过 AdGuard Home 同步")
+
             # Step 7: 发送通知
             self._send_notification(result=result, notify_context=notify_context)
 
@@ -306,6 +347,7 @@ class HostsPipeline:
                     detail_items=[
                         ("Hosts 记录数", total_hosts_count),
                         ("iKuai 同步数", result.get("ikuai_sync_count", 0)),
+                        ("AdGuard 同步数", result.get("adguard_sync_count", 0)),
                         ("历史补回数", result.get("history_fallback_count", 0)),
                     ],
                     result_text=("任务完成（有警告）" if warnings else "任务完成") if success else "任务失败",
