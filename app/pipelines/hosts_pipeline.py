@@ -100,7 +100,10 @@ class HostsPipeline:
             password=decrypt_secret(config.get("adguard.password", "")),
             verify_tls=config.get("adguard.verify_tls", True),
         )
-        return service if service.is_enabled else None
+        if not service.is_enabled:
+            service.close()
+            return None
+        return service
 
     async def run(
         self,

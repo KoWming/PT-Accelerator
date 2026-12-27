@@ -24,18 +24,31 @@ def _sync_failure_message(service: AdGuardHomeService) -> str:
 
 
 def _normalize_host(host: str) -> str:
-    """规范化 AdGuard Home 地址：保留协议与非默认端口，缺协议时补 http。"""
+    """规范化 AdGuard Home 地址：仅允许 http/https，兼容 IPv6、非默认端口与反代路径，非法输入抛出 ValueError。"""
     raw = str(host or "").strip().rstrip("/")
     if not raw:
         return ""
-    parsed = urlparse(raw if "://" in raw else f"http://{raw}")
-    scheme = "https" if parsed.scheme.lower() == "https" else "http"
-    hostname = parsed.hostname or raw
-    port = parsed.port
+    candidate = raw if "://" in raw else f"http://{raw}"
+    parsed = urlparse(candidate)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https"):
+        raise ValueError("AdGuard Home 地址仅支持 http:// 或 https:// 协议")
+
+    hostname = (parsed.hostname or "").strip()
+    if not hostname or any(ch.isspace() for ch in hostname):
+        raise ValueError("AdGuard Home 地址缺少有效主机名")
+
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError("AdGuard Home 地址端口无效") from exc
+
+    host_part = f"[{hostname}]" if ":" in hostname else hostname
     default_port = 443 if scheme == "https" else 80
+    path = parsed.path.rstrip("/") if parsed.path and parsed.path != "/" else ""
     if port and port != default_port:
-        return f"{scheme}://{hostname}:{port}"
-    return f"{scheme}://{hostname}"
+        return f"{scheme}://{host_part}:{port}{path}"
+    return f"{scheme}://{host_part}{path}"
 
 
 def _tracker_to_hostname(tracker_url: str) -> str | None:
@@ -55,9 +68,16 @@ def get_adguard_service(
     username: str | None = None,
     password: str | None = None,
     verify_tls: bool | None = None,
+    require_enabled: bool = True,
 ) -> AdGuardHomeService | None:
-    """创建 AdGuard Home 服务实例（参数缺省时取配置）。"""
-    resolved_host = _normalize_host(host if host is not None else config.get("adguard.host", ""))
+    """创建 AdGuard Home 服务实例（参数缺省时取配置；require_enabled=True 时校验开关已启用）。"""
+    if require_enabled and not config.get("adguard.enabled", False):
+        return None
+
+    try:
+        resolved_host = _normalize_host(host if host is not None else config.get("adguard.host", ""))
+    except ValueError:
+        return None
     resolved_username = (username if username is not None else config.get("adguard.username", "")) or ""
     if password is None:
         resolved_password = decrypt_secret(config.get("adguard.password", ""))
@@ -72,7 +92,10 @@ def get_adguard_service(
         password=resolved_password,
         verify_tls=resolved_verify,
     )
-    return service if service.is_enabled else None
+    if not service.is_enabled:
+        service.close()
+        return None
+    return service
 
 
 def _collect_cf_hosts() -> tuple[list[dict], str]:
@@ -114,25 +137,38 @@ def test_connection(
 ):
     """测试 AdGuard Home 连接。"""
     body = body or {}
-    host = body.get("host") or config.get("adguard.host", "")
-    username = body.get("username") or config.get("adguard.username", "")
-    password = body.get("password", "")
+    raw_host = body.get("host") or config.get("adguard.host", "")
+    username = str(body.get("username") or config.get("adguard.username", "") or "").strip()
+    raw_password = body.get("password")
+    password = str(raw_password) if isinstance(raw_password, str) else ""
     if not password or password == "********":
         password = decrypt_secret(config.get("adguard.password", ""))
-    verify_tls = body.get("verify_tls", config.get("adguard.verify_tls", True))
+    verify_tls = bool(body.get("verify_tls", config.get("adguard.verify_tls", True)))
 
-    if not host:
+    if not raw_host:
         return {"success": False, "message": "请先填写 AdGuard Home 地址"}
+    try:
+        host = _normalize_host(raw_host)
+    except ValueError as exc:
+        return {"success": False, "message": str(exc)}
     if not username or not password:
         return {"success": False, "message": "请先填写 AdGuard Home 用户名和密码"}
 
-    service = get_adguard_service(host=host, username=username, password=password, verify_tls=verify_tls)
+    service = get_adguard_service(
+        host=host,
+        username=username,
+        password=password,
+        verify_tls=verify_tls,
+        require_enabled=False,
+    )
     if not service:
         return {"success": False, "message": "AdGuard Home 配置不完整"}
 
-    success, message = service.test_connection()
-    service.close()
-    return {"success": success, "message": message}
+    try:
+        success, message = service.test_connection()
+        return {"success": success, "message": message}
+    finally:
+        service.close()
 
 
 @router.post("/save")
@@ -142,12 +178,18 @@ def save_config(
     _csrf: None = Depends(verify_csrf_token),
 ):
     """保存 AdGuard Home 配置（密码加密存储）。"""
+    body = body or {}
     enabled = bool(body.get("enabled", False))
-    host = _normalize_host(body.get("host", ""))
+    try:
+        host = _normalize_host(body.get("host", ""))
+    except ValueError as exc:
+        return {"success": False, "message": str(exc)}
     username = str(body.get("username", "") or "").strip()
     verify_tls = bool(body.get("verify_tls", config.get("adguard.verify_tls", True)))
 
-    password = body.get("password", "")
+    raw_password = body.get("password")
+    incoming_password = raw_password if isinstance(raw_password, str) else ""
+    password = incoming_password
     if not password or password == "********":
         password = decrypt_secret(config.get("adguard.password", ""))
 
@@ -160,15 +202,23 @@ def save_config(
     config.set("adguard.host", host)
     config.set("adguard.username", username)
     config.set("adguard.verify_tls", verify_tls)
-    if body.get("password") and body["password"] != "********":
-        config.set("adguard.password", encrypt_secret(body["password"]))
+    if incoming_password and incoming_password != "********":
+        config.set("adguard.password", encrypt_secret(incoming_password))
     config.save()
 
     if enabled and host and username and password:
-        service = get_adguard_service(host=host, username=username, password=password, verify_tls=verify_tls)
+        service = get_adguard_service(
+            host=host,
+            username=username,
+            password=password,
+            verify_tls=verify_tls,
+            require_enabled=False,
+        )
         if service:
-            success, message = service.test_connection()
-            service.close()
+            try:
+                success, message = service.test_connection()
+            finally:
+                service.close()
             if success:
                 return {"success": True, "message": "配置已保存，连接测试成功"}
             return {"success": False, "message": f"配置已保存，但连接测试失败：{message}"}
@@ -269,6 +319,7 @@ def delete_record(
     _csrf: None = Depends(verify_csrf_token),
 ):
     """删除指定重写记录。"""
+    body = body or {}
     domain = str(body.get("domain", "") or "").strip()
     answer = str(body.get("answer", "") or "").strip()
     if not domain or not answer:

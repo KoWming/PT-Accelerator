@@ -309,5 +309,151 @@ def test_load_state_recovers_from_corrupted_file(tmp_path):
         service.close()
 
 
+# ==================== 审计加固回归 ====================
+
+
+def test_disabled_adguard_blocks_records_sync_and_delete_while_allowing_test(monkeypatch):
+    """开关关闭时拒绝 /records、/sync、/delete-record，但允许 /test 预测试连接。"""
+    from app.routes import adguard as adguard_routes
+
+    class FakeConfig:
+        def __init__(self):
+            self._data = {
+                "adguard": {
+                    "enabled": False,
+                    "host": "http://127.0.0.1:3000",
+                    "username": "admin",
+                    "password": "plain-password",
+                    "verify_tls": True,
+                }
+            }
+
+        def get(self, key, default=None):
+            section, field = key.split(".")
+            return self._data.get(section, {}).get(field, default)
+
+    monkeypatch.setattr(adguard_routes, "config", FakeConfig())
+
+    assert adguard_routes.get_adguard_service() is None
+    assert adguard_routes.get_records(session={})["success"] is False
+    assert adguard_routes.sync_dns([{"domain": "a.example.com", "ip": "1.1.1.1"}], session={}, _csrf=None)["success"] is False
+    assert adguard_routes.delete_record({"domain": "a.example.com", "answer": "1.1.1.1"}, session={}, _csrf=None)["success"] is False
+
+    # /test 通过 require_enabled=False 仍可创建服务进行预检
+    closed = {"flag": False}
+
+    class DummyService:
+        is_enabled = True
+
+        def test_connection(self):
+            return True, "ok"
+
+        def close(self):
+            closed["flag"] = True
+
+    monkeypatch.setattr(adguard_routes, "AdGuardHomeService", lambda **kw: DummyService())
+    res = adguard_routes.test_connection({}, session={}, _csrf=None)
+    assert res == {"success": True, "message": "ok"}
+    assert closed["flag"] is True
+
+
+def test_normalize_host_supports_ipv6_subpath_and_rejects_invalid_inputs(monkeypatch):
+    """地址规范化支持 IPv6 与反代路径，非法协议/端口返回明确错误而非 500。"""
+    from app.routes import adguard as adguard_routes
+
+    assert adguard_routes._normalize_host("") == ""
+    assert adguard_routes._normalize_host("http://[::1]:3000/") == "http://[::1]:3000"
+    assert adguard_routes._normalize_host("https://[fd00::1]:443/adguard/") == "https://[fd00::1]/adguard"
+    assert adguard_routes._normalize_host("192.168.1.10:3003") == "http://192.168.1.10:3003"
+
+    for bad in ("http://192.168.1.1:abc", "http://192.168.1.1:99999", "ftp://192.168.1.1"):
+        with pytest.raises(ValueError):
+            adguard_routes._normalize_host(bad)
+
+        save_res = adguard_routes.save_config(
+            {"enabled": True, "host": bad, "username": "admin", "password": "pw"},
+            session={},
+            _csrf=None,
+        )
+        assert save_res["success"] is False
+        test_res = adguard_routes.test_connection(
+            {"host": bad, "username": "admin", "password": "pw"},
+            session={},
+            _csrf=None,
+        )
+        assert test_res["success"] is False
+
+
+def test_incomplete_credentials_do_not_instantiate_httpx_client(tmp_path):
+    """缺少用户名或密码时不创建 httpx.Client，避免连接池泄漏。"""
+    service = AdGuardHomeService(
+        "http://127.0.0.1:3000", "", "pass", state_path=str(tmp_path / "state.json")
+    )
+    assert service.is_enabled is False
+    assert service._client is None
+
+
+def test_sync_normalizes_case_and_ipv6_on_readback_and_excludes_missing_from_state(tmp_path, monkeypatch):
+    """回读校验规范化大小写与 IPv6 格式，且未生效条目不写入本地受管清单。"""
+    state_path = tmp_path / "state.json"
+    service = AdGuardHomeService(
+        "http://127.0.0.1:3000", "admin", "pass", state_path=str(state_path)
+    )
+    remote: list[dict] = []
+
+    def fake_add(domain, answer):
+        if domain == "fail.example.com":
+            return False
+        # 模拟服务端返回大写域名与非压缩 IPv6
+        if ":" in answer:
+            remote.append({"domain": domain.upper() + ".", "answer": "2606:4700:0000:0000:0000:0000:0000:0001"})
+        else:
+            remote.append({"domain": domain.upper(), "answer": answer})
+        return True
+
+    monkeypatch.setattr(service, "_ensure_login", lambda: None)
+    monkeypatch.setattr(service, "_list_rewrites", lambda: [dict(item) for item in remote])
+    monkeypatch.setattr(service, "_add", fake_add)
+    monkeypatch.setattr(service, "_delete", lambda d, a: True)
+
+    try:
+        # 场景 1：IPv6 + 大写回读成功
+        ok = service.sync_hosts_to_dns([{"domain": "v6.example.com", "ip": "2606:4700::0001"}])
+        assert ok is True
+        assert service.last_sync_count == 1
+
+        # 场景 2：部分写入失败时，仅记录已生效条目，不把 missing 写入 state
+        ok2 = service.sync_hosts_to_dns([
+            {"domain": "ok.example.com", "ip": "1.1.1.1"},
+            {"domain": "fail.example.com", "ip": "2.2.2.2"},
+        ])
+        assert ok2 is False
+        assert service.last_sync_count == 1
+        saved = json.loads(state_path.read_text(encoding="utf-8"))
+        saved_pairs = {(i["domain"], i["answer"]) for i in saved["entries"]}
+        assert ("ok.example.com", "1.1.1.1") in saved_pairs
+        assert ("fail.example.com", "2.2.2.2") not in saved_pairs
+    finally:
+        service.close()
+
+
+def test_settings_update_config_hints_adguard_dedicated_endpoint():
+    """通用配置接口拒绝 adguard 节并提示使用 /api/adguard/save。"""
+    import asyncio
+    from fastapi import HTTPException
+    from app.routes import settings as settings_route
+
+    with pytest.raises(HTTPException) as exc_info:
+        asyncio.run(
+            settings_route.update_config(
+                {"adguard": {"enabled": True}},
+                session={"username": "admin"},
+                _csrf=None,
+            )
+        )
+    assert exc_info.value.status_code == 400
+    assert "/api/adguard/save" in str(exc_info.value.detail)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-q"]))

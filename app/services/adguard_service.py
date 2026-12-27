@@ -22,12 +22,16 @@ from typing import Any
 
 import httpx
 
+from app.utils.file_lock import file_lock
 from app.utils.logger import get_logger
 
 logger = get_logger(__name__)
 
 # 上次同步清单（用于识别"本项目写入过"的条目）
 STATE_PATH = os.path.join("cache", "adguard_synced.json")
+
+# 进程级互斥锁：串行化不同请求/管线实例对 AdGuard 重写列表与本地同步清单的并发修改
+_ADGUARD_SYNC_LOCK = threading.RLock()
 
 # AdGuard Home 重写条目域名校验
 _DOMAIN_RE = re.compile(
@@ -73,7 +77,7 @@ class AdGuardHomeService:
         self.last_warnings: list[str] = []
 
         self._client = None
-        if self._base_url:
+        if self._base_url and self._username and self._password:
             self._client = httpx.Client(
                 base_url=self._base_url,
                 timeout=timeout,
@@ -183,20 +187,35 @@ class AdGuardHomeService:
         with self._lock:
             return self._list_rewrites()
 
+    @staticmethod
+    def _normalize_pair(domain: str, answer: str) -> tuple[str, str]:
+        """规范化 (domain, answer) 用于去重、比对与回读校验（小写去尾点 + IP 规范格式）。"""
+        norm_domain = str(domain or "").strip().lower().rstrip(".")
+        norm_answer = str(answer or "").strip()
+        if norm_answer:
+            try:
+                norm_answer = str(ipaddress.ip_address(norm_answer))
+            except ValueError:
+                pass
+        return norm_domain, norm_answer
+
     def delete_dns_record(self, domain: str, answer: str) -> bool:
-        """删除单条重写记录。"""
-        with self._lock:
+        """删除单条重写记录，并同步清理本地受管清单。"""
+        with _ADGUARD_SYNC_LOCK, self._lock:
             deleted = self._delete(domain, answer)
-        if deleted:
-            # 同步更新本地清单，避免下次同步误判
-            state = self._load_state()
-            entries = {
-                (str(item.get("domain", "")), str(item.get("answer", "")))
-                for item in state.get("entries", [])
-                if isinstance(item, dict)
-            }
-            entries.discard((domain, answer))
-            self._save_state(entries)
+            if deleted:
+                # 同步更新本地清单，避免下次同步误判
+                target_norm = self._normalize_pair(domain, answer)
+                state = self._load_state()
+                entries = {
+                    self._normalize_pair(item.get("domain", ""), item.get("answer", ""))
+                    for item in state.get("entries", [])
+                    if isinstance(item, dict)
+                }
+                entries.discard((domain, answer))
+                entries.discard(target_norm)
+                entries.discard(("", ""))
+                self._save_state(entries)
         return deleted
 
     def _expand_multi_ip(self, hosts: list[dict]) -> list[dict]:
@@ -233,29 +252,37 @@ class AdGuardHomeService:
         }
 
         try:
-            with self._lock:
+            with _ADGUARD_SYNC_LOCK, self._lock:
                 self._ensure_login()
 
                 existing = self._list_rewrites()
-                existing_pairs = {
-                    (str(item.get("domain", "")), str(item.get("answer", "")))
-                    for item in existing
-                }
+                existing_by_norm: dict[tuple[str, str], tuple[str, str]] = {}
+                for item in existing:
+                    if not isinstance(item, dict):
+                        continue
+                    raw_pair = (str(item.get("domain", "")), str(item.get("answer", "")))
+                    norm_pair = self._normalize_pair(*raw_pair)
+                    if norm_pair[0] and norm_pair[1]:
+                        existing_by_norm[norm_pair] = raw_pair
+                existing_pairs = set(existing_by_norm.keys())
 
                 state = self._load_state()
                 managed = {
-                    (str(item.get("domain", "")), str(item.get("answer", "")))
+                    self._normalize_pair(item.get("domain", ""), item.get("answer", ""))
                     for item in state.get("entries", [])
                     if isinstance(item, dict)
                 }
+                managed = {(d, a) for d, a in managed if d and a}
 
                 # 1) 清理本项目写过、但本次优选结果已不含的旧条目
                 stale = managed - desired_pairs
                 failed_stale: set[tuple[str, str]] = set()
                 for domain, answer in sorted(stale):
-                    if (domain, answer) not in existing_pairs:
+                    raw_pair = existing_by_norm.get((domain, answer))
+                    if raw_pair is None:
                         continue
-                    if self._delete(domain, answer):
+                    if self._delete(*raw_pair):
+                        existing_by_norm.pop((domain, answer), None)
                         existing_pairs.discard((domain, answer))
                     else:
                         failed_stale.add((domain, answer))
@@ -277,19 +304,22 @@ class AdGuardHomeService:
                     if self._add(domain, answer):
                         added += 1
                         existing_pairs.add((domain, answer))
+                        existing_by_norm[(domain, answer)] = (domain, answer)
                     else:
                         self.last_warnings.append(f"写入失败：{domain} → {answer}")
 
-                # 3) 回读校验
+                # 3) 回读校验（规范化域名与 IP 表示，避免大小写或 IPv6 压缩格式误判）
                 verified = {
-                    (str(item.get("domain", "")), str(item.get("answer", "")))
+                    self._normalize_pair(item.get("domain", ""), item.get("answer", ""))
                     for item in self._list_rewrites()
+                    if isinstance(item, dict)
                 }
                 missing = desired_pairs - verified
+                applied_pairs = desired_pairs - missing
 
-                # 本次同步清单 = 已生效条目 + 清理失败的旧条目（留待下次继续清理）
-                self._save_state(desired_pairs | failed_stale)
-                self.last_sync_count = len(desired_pairs) - len(missing)
+                # 本次同步清单 = 实际已生效条目 + 清理失败的旧条目（留待下次继续清理）
+                self._save_state(applied_pairs | failed_stale)
+                self.last_sync_count = len(applied_pairs)
 
             if missing:
                 preview = ", ".join(f"{d}→{a}" for d, a in sorted(missing)[:5])
@@ -361,11 +391,11 @@ class AdGuardHomeService:
                 self.last_warnings.append(f"跳过非法域名：{domain}")
                 continue
             try:
-                ipaddress.ip_address(ip)
+                canonical_ip = str(ipaddress.ip_address(ip))
             except ValueError:
                 self.last_warnings.append(f"跳过非法 IP：{domain} → {ip}")
                 continue
-            result.setdefault(domain, set()).add(ip)
+            result.setdefault(domain, set()).add(canonical_ip)
         return result
 
     def _load_state(self) -> dict[str, Any]:
@@ -391,9 +421,16 @@ class AdGuardHomeService:
             directory = os.path.dirname(self._state_path)
             if directory:
                 os.makedirs(directory, exist_ok=True)
+            lock_path = f"{self._state_path}.lock"
             tmp_path = f"{self._state_path}.tmp"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(payload, f, ensure_ascii=False, indent=2)
-            os.replace(tmp_path, self._state_path)
+            with file_lock(lock_path):
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump(payload, f, ensure_ascii=False, indent=2)
+                    f.flush()
+                    try:
+                        os.fsync(f.fileno())
+                    except OSError:
+                        pass
+                os.replace(tmp_path, self._state_path)
         except Exception as exc:
             logger.warning(f"保存 AdGuard 同步清单失败：{exc}")

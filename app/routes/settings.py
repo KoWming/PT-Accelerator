@@ -141,7 +141,7 @@ async def update_config(
         config.set("auth.username", username)
 
     # 仅允许更新 auth.username 与安全的基础 app 字段；
-    # 其余模块（hosts / downloaders / backup / notify / ikuai / mihosts / cfst / scheduler）
+    # 其余模块（hosts / downloaders / backup / notify / ikuai / mihosts / adguard / cfst / scheduler）
     # 包含路径白名单校验或敏感凭据加密，必须走各自专用接口。
     dedicated_section_hints = {
         "hosts": "/api/hosts/config",
@@ -151,6 +151,7 @@ async def update_config(
         "notify": "/api/notify",
         "ikuai": "/api/ikuai/save",
         "mihosts": "/api/mihosts/save",
+        "adguard": "/api/adguard/save",
         "cfst": "/api/cfst/config",
     }
     allowed_app_keys = {"debug", "https_proxy"}

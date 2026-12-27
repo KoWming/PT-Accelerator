@@ -173,37 +173,56 @@ const testing = ref(false);
 const syncing = ref(false);
 const loadingRecords = ref(false);
 const deletingKey = ref('');
+const savedEnabled = ref(false);
 const records = ref<AdGuardDnsRecord[]>([]);
 const recordsHint = ref('');
 const feedback = ref<{ type: 'success' | 'danger'; text: string } | null>(null);
 
 const PASSWORD_MASK = '********';
+const DISABLED_RECORDS_HINT = 'AdGuard Home 同步未启用，保存并启用后可查看重写记录。';
 
 const setFeedback = (type: 'success' | 'danger', text: string) => {
     feedback.value = { type, text };
 };
 
 const toMessage = (error: unknown, fallback: string) => {
+    if (error && typeof error === 'object' && 'response' in error) {
+        const resp = (error as { response?: { data?: { detail?: unknown; message?: unknown } } }).response;
+        if (typeof resp?.data?.detail === 'string' && resp.data.detail) {
+            return resp.data.detail;
+        }
+        if (typeof resp?.data?.message === 'string' && resp.data.message) {
+            return resp.data.message;
+        }
+    }
     if (error instanceof Error && error.message) {
         return error.message;
     }
     return fallback;
 };
 
-const loadStatus = async () => {
+const loadStatus = async (silentError = false) => {
     try {
         const status = await adguardApi.getStatus();
         form.enabled = Boolean(status.enabled);
+        savedEnabled.value = form.enabled;
         form.host = status.host || '';
         form.username = status.username || '';
         form.verify_tls = status.verify_tls !== false;
         form.password = status.password || '';
     } catch (error) {
-        setFeedback('danger', toMessage(error, '读取 AdGuard Home 配置失败'));
+        if (!silentError) {
+            setFeedback('danger', toMessage(error, '读取 AdGuard Home 配置失败'));
+        }
     }
 };
 
 const loadRecords = async () => {
+    if (!savedEnabled.value) {
+        records.value = [];
+        recordsHint.value = DISABLED_RECORDS_HINT;
+        return;
+    }
     loadingRecords.value = true;
     recordsHint.value = '';
     try {
@@ -230,9 +249,15 @@ const saveSettings = async () => {
         setFeedback(result.success ? 'success' : 'danger', result.message || '配置已保存');
         if (result.success) {
             await loadStatus();
+            await loadRecords();
         }
     } catch (error) {
-        setFeedback('danger', toMessage(error, '保存 AdGuard Home 配置失败'));
+        const message = toMessage(error, '保存 AdGuard Home 配置失败');
+        setFeedback('danger', message);
+        // 后端在“配置已保存，但连接测试失败”场景下已落盘新凭据，刷新脱敏状态避免明文残留输入框
+        if (message.includes('配置已保存')) {
+            await loadStatus(true);
+        }
     } finally {
         saving.value = false;
     }
