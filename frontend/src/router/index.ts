@@ -84,6 +84,12 @@ const router = createRouter({
                 },
 
                 {
+                    path: 'adguard',
+                    name: 'adguard',
+                    component: () => import('@/views/AdGuardView.vue'),
+                },
+
+                {
                     path: 'settings/mihosts',
                     redirect: { path: '/settings/ikuai-dns', query: { tab: 'mihosts' } },
                 },

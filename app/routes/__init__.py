@@ -15,6 +15,7 @@ from app.routes import (
     backup,
     ikuai,
     mihosts,
+    adguard,
     logs,
 )
 
@@ -31,4 +32,5 @@ router.include_router(notify.router, prefix="/notify", tags=["通知"])
 router.include_router(backup.router, prefix="/backup", tags=["备份"])
 router.include_router(ikuai.router, prefix="/ikuai", tags=["爱快DNS"])
 router.include_router(mihosts.router, prefix="/mihosts", tags=["小米路由器"])
+router.include_router(adguard.router, prefix="/adguard", tags=["AdGuardHome"])
 router.include_router(logs.router, prefix="", tags=["日志"])

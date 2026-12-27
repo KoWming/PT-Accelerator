@@ -59,6 +59,12 @@
             <span class="nav-label">远程同步管理</span>
           </router-link>
         </li>
+        <li class="nav-item">
+          <router-link to="/adguard" class="nav-link" active-class="active" data-nav-key="adguard">
+            <i class="bx bx-shield-quarter nav-icon"></i>
+            <span class="nav-label">AdGuard 同步</span>
+          </router-link>
+        </li>
 
         <li class="nav-header">
 
@@ -181,6 +187,7 @@ const activeMainKey = computed(() => {
   if (route.path.startsWith('/hosts')) return 'hosts';
   if (route.path.startsWith('/trackers')) return 'trackers';
   if (isIkuaiDnsRoute.value) return 'remote-sync';
+  if (route.path.startsWith('/adguard')) return 'adguard';
   if (route.path.startsWith('/settings')) return 'settings';
   return '';
 });

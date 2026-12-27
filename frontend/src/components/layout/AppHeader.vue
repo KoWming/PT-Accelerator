@@ -40,6 +40,8 @@ const pageTitle = computed(() => {
       return '测速设置';
     case 'settings-ikuai-dns':
       return '远程同步管理';
+    case 'adguard':
+      return 'AdGuard 同步';
     case 'settings-about':
       return '关于';
     case 'settings':
